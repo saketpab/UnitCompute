@@ -8,10 +8,13 @@ From the repository root, install the dependencies in your Python environment an
 
 ```sh
 python -m pip install -r requirements.txt
+export UNICOMPUTE_LOCAL_CHAT_DEMO=1
 python -m uvicorn api:app --reload
 ```
 
 Set `GOOGLE_API_KEY` in your environment or in the repository's local `.env` file to try the agent. Keep the key on the backend. Open [interactive API docs](http://127.0.0.1:8000/docs), select an endpoint, and choose **Try it out**. Use `GET /health` to confirm the server responds with `{"status":"ok"}`.
+
+`UNICOMPUTE_LOCAL_CHAT_DEMO=1` enables unauthenticated follow-ups on a local server with provisioning disabled. For a shared deployment, supply a caller-scoped ownership check from `get_chat_ownership()`. Every follow-up checks chat ownership before accessing the checkpoint or launch record. Without an ownership provider, follow-ups return HTTP 503 unless the local demo is enabled. A denied check returns HTTP 404.
 
 ## Start a conversation
 
@@ -67,7 +70,7 @@ The agent may ask another question or return a plan for review. An abbreviated p
 {"action":"approve","interrupt_id":"example-revised-plan-id"}
 ```
 
-Approval submits the approved plan for launch in the same request when a provisioning service is configured. The final response includes `"type":"approved"`, the `chat_id`, the approved `plan`, and these launch fields:
+Approval submits the approved plan for launch in the same request when a provisioning service is configured. If submission returns HTTP 503, retry the same approval with the same `chat_id` and `interrupt_id`. Once accepted, the same request returns the existing resource ID. The final response includes `"type":"approved"`, the `chat_id`, the approved `plan`, and these launch fields:
 
 | Launch status | Resource ID | What to display |
 | --- | --- | --- |
@@ -119,6 +122,10 @@ Both routes currently return HTTP 503 because there is no configured instance se
 
 ## Wire up provisioning
 
-Provide a caller-scoped `ProvisioningService` from `get_provisioning_service()` in `api.py` once authentication and database ownership are connected. Its `owns_chat()` method checks chat ownership before FastAPI accepts an approval that could launch an instance.
+Provide a caller-scoped `ProvisioningService` from `get_provisioning_service()` in `api.py` once authentication and database ownership are connected. Provisioning requires a configured ownership provider, including when the local demo flag is set.
 
-`submit_launch(chat_id=..., plan=..., request_id=...)` receives the agent's structured `VMPlan`. Persist the approved plan and its owner, submit that plan to the AWS service, and return the UniCompute resource ID. Use `request_id` to deduplicate the submission in storage and in the AWS call. Persist launch progress, including the AWS instance ID and status, so the dashboard can display it. The service must own recovery for launches it has accepted, since an already-consumed chat approval returns HTTP 409 if posted again.
+- `save_pending_launch()` atomically stores the exact `VMPlan` and its display summary before FastAPI resumes the graph. Key the record by chat ID and approval interrupt ID, and return the existing record if it is already saved.
+- `get_launch()` loads the record and its resource ID, if accepted, so a retry can recover even after the graph checkpoint is gone.
+- `submit_launch()` uses the saved plan and stable `request_id`. Deduplicate submissions in storage and at AWS, including concurrent calls or a lost response. Persist the resource ID before returning it and record the AWS ID and status for the dashboard. Raise `LaunchUnavailable` for a retryable submission failure.
+
+The API tests use fake storage and provisioning. Recovery after a process restart depends on a durable implementation of this interface.

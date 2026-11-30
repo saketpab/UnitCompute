@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 import api
 from agent.agent_graph import build_agent_graph
 from agent.checkpointing import create_development_checkpointer
-from agent.models import AgentIntent, VMPlan, VMRequest
+from agent.models import AgentIntent, VMRequest
 from agent.planner import PlanBuilder
 from agent.requirements import RequirementChecker
 from agent.workflow import build_create_ec2_workflow
@@ -61,30 +61,68 @@ class CannedTranslator:
 
 # Record submitted plans without using PostgreSQL or AWS.
 class FakeProvisioningService:
-    # Start with access allowed and no recorded submissions.
+    # Start with empty launch storage and fail the first submission.
     def __init__(self):
-        self.allowed = True
+        self.records = {}
         self.submissions = []
         self.resource_id = UUID("498b1ce6-a1d0-471b-bbca-f6f6e1c3e2df")
 
-    # Simulate the ownership lookup provided by the database integration.
-    def owns_chat(self, *, chat_id: UUID) -> bool:
-        return self.allowed
+    # Return the saved record for this approval.
+    def get_launch(self, *, chat_id: UUID, interrupt_id: str) -> api.LaunchRecord | None:
+        return self.records.get((chat_id, interrupt_id))
 
-    # Record the exact plan and request ID sent by FastAPI.
-    def submit_launch(self, *, chat_id: UUID, plan: VMPlan, request_id: str) -> UUID:
-        self.submissions.append((chat_id, plan, request_id))
+    # Save the plan once for the chat and approval pair.
+    def save_pending_launch(
+        self, *, chat_id: UUID, interrupt_id: str, launch: api.LaunchRecord
+    ) -> api.LaunchRecord:
+        return self.records.setdefault((chat_id, interrupt_id), launch)
+
+    # Simulate a transient failure followed by durable acceptance.
+    def submit_launch(self, *, chat_id: UUID, interrupt_id: str, request_id: str) -> UUID:
+        key = (chat_id, interrupt_id)
+        launch = self.records[key]
+        self.submissions.append((chat_id, launch.plan, request_id))
+        if len(self.submissions) == 1:
+            raise api.LaunchUnavailable
+        self.records[key] = launch.model_copy(update={"resource_id": self.resource_id})
         return self.resource_id
 
 
-@pytest.mark.parametrize("launch_enabled", [False, True])
+# Verify every follow-up checks ownership before touching the graph, even without AWS.
+def test_followups_require_ownership(monkeypatch):
+    monkeypatch.delenv("UNICOMPUTE_LOCAL_CHAT_DEMO", raising=False)
+
+    # Fail immediately if a denied request tries to read the graph.
+    def unexpected_graph():
+        pytest.fail("A denied request accessed the graph.")
+
+    monkeypatch.setattr(api, "get_graph", unexpected_graph)
+    path = "/api/chats/498b1ce6-a1d0-471b-bbca-f6f6e1c3e2df/messages"
+    with TestClient(api.app) as client:
+        body = {"action": "approve", "interrupt_id": "review"}
+        assert client.post(path, json=body).status_code == 503
+        monkeypatch.setitem(
+            api.app.dependency_overrides, api.get_chat_ownership, lambda: lambda chat_id: False
+        )
+        for action in (
+            {"action": "clarify", "message": "Ubuntu"},
+            {"action": "change", "changes": "40 GB"},
+            {"action": "approve"},
+        ):
+            assert client.post(path, json={"interrupt_id": "review", **action}).status_code == 404
+
+
+@pytest.mark.parametrize("launch_enabled,lose_checkpoint", [(False, False), (True, False), (True, True)])
 # Verify the full chat workflow both with and without a configured provisioning service.
-def test_chat_clarify_revise_and_approve(monkeypatch, launch_enabled):
+def test_chat_clarify_revise_and_approve(monkeypatch, launch_enabled, lose_checkpoint):
     workflow = build_create_ec2_workflow(CannedTranslator(), RequirementChecker(), PlanBuilder())
     graph = build_agent_graph(
         CreateRouter(), workflow, checkpointer=create_development_checkpointer()
     )
     monkeypatch.setattr(api, "get_graph", lambda: graph)
+    monkeypatch.setitem(
+        api.app.dependency_overrides, api.get_chat_ownership, lambda: lambda chat_id: True
+    )
     provisioning = FakeProvisioningService()
     if launch_enabled:
         monkeypatch.setitem(
@@ -128,10 +166,17 @@ def test_chat_clarify_revise_and_approve(monkeypatch, launch_enabled):
 
         approval = {"action": "approve", "interrupt_id": revised["interrupt_id"]}
         if launch_enabled:
-            provisioning.allowed = False
-            assert client.post(path, json=approval).status_code == 404
-            assert provisioning.submissions == []
-            provisioning.allowed = True
+            assert client.post(path, json=approval).status_code == 503
+            chat_id = UUID(question["chat_id"])
+            assert graph.get_state({"configurable": {"thread_id": str(chat_id)}}).values[
+                "approval_status"
+            ] == "approved"
+            assert provisioning.records[(chat_id, revised["interrupt_id"])].resource_id is None
+            if lose_checkpoint:
+                fresh_graph = build_agent_graph(
+                    CreateRouter(), workflow, checkpointer=create_development_checkpointer()
+                )
+                monkeypatch.setattr(api, "get_graph", lambda: fresh_graph)
 
         response = client.post(path, json=approval)
         assert response.status_code == 200, response.text
@@ -142,14 +187,17 @@ def test_chat_clarify_revise_and_approve(monkeypatch, launch_enabled):
             "launch_status": "accepted" if launch_enabled else "not_configured",
             "resource_id": str(provisioning.resource_id) if launch_enabled else None,
         }
-        assert client.post(path, json=approval).status_code == 409
+        replay = client.post(path, json=approval)
         if launch_enabled:
+            assert replay.status_code == 200
+            assert replay.json() == response.json()
             chat_id = UUID(question["chat_id"])
             expected_plan = PlanBuilder().build(VMRequest(
                 operating_system="ubuntu", compute_size="small", region="us-east-2", disk_gb=40
             ))
-            assert provisioning.submissions == [(chat_id, expected_plan, chat_id.hex)]
+            assert provisioning.submissions == [(chat_id, expected_plan, chat_id.hex)] * 2
         else:
+            assert replay.status_code == 409
             assert provisioning.submissions == []
 
 

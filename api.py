@@ -2,7 +2,7 @@
 
 from os import getenv
 from threading import Lock
-from typing import Annotated, Literal, Protocol
+from typing import Annotated, Callable, Literal, Protocol
 from uuid import UUID, uuid4
 
 from fastapi import Depends, FastAPI, HTTPException, Response
@@ -109,13 +109,30 @@ FollowUpReply = Annotated[
 InstanceAction = Literal["start", "stop", "reboot", "terminate"]
 
 
-# Define the launch operations FastAPI needs from the AWS and database integration.
-class ProvisioningService(Protocol):
-    # Check that the caller owns the chat before approval can trigger a launch.
-    def owns_chat(self, *, chat_id: UUID) -> bool: ...
+# Store the exact plan and review so approval retries can outlive the graph checkpoint.
+class LaunchRecord(BaseModel):
+    plan: VMPlan
+    review: dict[str, str | int | None]
+    resource_id: UUID | None = None
 
-    # Record the approved plan, start provisioning, and return its UniCompute resource ID.
-    def submit_launch(self, *, chat_id: UUID, plan: VMPlan, request_id: str) -> UUID: ...
+
+# Signal that a launch submission should be retried using the same approval.
+class LaunchUnavailable(Exception):
+    pass
+
+
+# Define the durable storage and submission operations used by the approval route.
+class ProvisioningService(Protocol):
+    # Look up the pending or accepted launch created for this exact approval.
+    def get_launch(self, *, chat_id: UUID, interrupt_id: str) -> LaunchRecord | None: ...
+
+    # Persist the pending launch atomically and return the existing record on a retry.
+    def save_pending_launch(
+        self, *, chat_id: UUID, interrupt_id: str, launch: LaunchRecord
+    ) -> LaunchRecord: ...
+
+    # Submit the saved launch idempotently and persist its resource ID before returning.
+    def submit_launch(self, *, chat_id: UUID, interrupt_id: str, request_id: str) -> UUID: ...
 
 
 # Leave approval available for local demos until the real service is wired in.
@@ -125,6 +142,16 @@ def get_provisioning_service() -> ProvisioningService | None:
 
 ProvisioningServiceDependency = Annotated[
     ProvisioningService | None, Depends(get_provisioning_service)
+]
+
+
+# Provide a caller-scoped ownership check once authentication is connected.
+def get_chat_ownership() -> Callable[[UUID], bool] | None:
+    return None
+
+
+ChatOwnershipDependency = Annotated[
+    Callable[[UUID], bool] | None, Depends(get_chat_ownership)
 ]
 
 
@@ -233,48 +260,92 @@ def format_reply(chat_id: UUID, result: dict) -> dict:
     raise HTTPException(status_code=502, detail="The AI agent returned no reply.")
 
 
+# Return an existing resource or retry submission with the original cloud request ID.
+def submit_approved_launch(
+    provisioning: ProvisioningService, chat_id: UUID, interrupt_id: str, launch: LaunchRecord
+) -> dict:
+    try:
+        resource_id = launch.resource_id or provisioning.submit_launch(
+            chat_id=chat_id, interrupt_id=interrupt_id, request_id=chat_id.hex
+        )
+    except LaunchUnavailable as exc:
+        raise HTTPException(
+            status_code=503, detail="Launch submission unavailable. Retry the same approval."
+        ) from exc
+    return {
+        "chat_id": chat_id,
+        "type": "approved",
+        "plan": launch.review,
+        "launch_status": "accepted",
+        "resource_id": resource_id,
+    }
+
+
 @app.post("/api/chats/{chat_id}/messages", response_model=FollowUpReply)
 # Validate the reply against the pending question or plan and resume the conversation.
 def continue_chat(
     chat_id: UUID,
     request: Annotated[Clarify | RevisePlan | ApprovePlan, Field(discriminator="action")],
     provisioning: ProvisioningServiceDependency,
+    owns_chat: ChatOwnershipDependency,
 ) -> dict:
     from langgraph.types import Command
 
-    if (
-        isinstance(request, ApprovePlan)
-        and provisioning is not None
-        and not provisioning.owns_chat(chat_id=chat_id)
-    ):
+    # Only an explicitly enabled local demo can proceed without an ownership provider.
+    if owns_chat is None:
+        if provisioning is not None or getenv("UNICOMPUTE_LOCAL_CHAT_DEMO") != "1":
+            raise HTTPException(status_code=503, detail="Chat ownership is not configured.")
+    elif not owns_chat(chat_id):
         raise HTTPException(status_code=404, detail="Chat not found.")
 
-    graph = get_graph()
     config = {"configurable": {"thread_id": str(chat_id)}}
     with chat_locks[chat_id.int % len(chat_locks)]:
-        snapshot = graph.get_state(config)
+        launch = (
+            provisioning.get_launch(chat_id=chat_id, interrupt_id=request.interrupt_id)
+            if provisioning is not None else None
+        )
+        if launch is not None and not isinstance(request, ApprovePlan):
+            raise HTTPException(status_code=409, detail="This plan was already approved.")
+        if launch is not None and launch.resource_id is not None:
+            return submit_approved_launch(provisioning, chat_id, request.interrupt_id, launch)
+
+        graph = get_graph()
+        snapshot = graph.get_state(config, subgraphs=provisioning is not None)
+        paused_task = next(
+            (task for task in snapshot.tasks if any(
+                interrupt.id == request.interrupt_id for interrupt in task.interrupts
+            )),
+            None,
+        )
+        # A saved approval can still be submitted if its graph already advanced or expired.
+        if launch is not None and paused_task is None:
+            return submit_approved_launch(provisioning, chat_id, request.interrupt_id, launch)
         if not snapshot.values:
             raise HTTPException(status_code=404, detail="Chat not found.")
 
         # Match the pending interrupt so an old form cannot approve a revised plan.
-        pending = [interrupt for task in snapshot.tasks for interrupt in task.interrupts]
-        if not pending or pending[0].id != request.interrupt_id:
+        if paused_task is None:
             raise HTTPException(status_code=409, detail="This reply is no longer current.")
+        pending = next(item for item in paused_task.interrupts if item.id == request.interrupt_id)
 
-        if pending[0].value["type"] == "missing_detail" and isinstance(request, Clarify):
+        if pending.value["type"] == "missing_detail" and isinstance(request, Clarify):
             answer = request.message
-        elif pending[0].value["type"] == "approval" and not isinstance(request, Clarify):
+        elif pending.value["type"] == "approval" and not isinstance(request, Clarify):
             answer = request.model_dump(exclude={"interrupt_id"})
         else:
             raise HTTPException(status_code=409, detail="That action does not match the current question.")
 
-        # Resume the existing LangGraph thread from its checkpoint with this reply.
-        result = graph.invoke(Command(resume=answer), config)
-        reply = format_reply(chat_id, result)
-        if isinstance(request, ApprovePlan) and reply["type"] == "approved" and provisioning is not None:
-            # One approved plan can launch per chat, so the chat ID is the stable request ID.
-            resource_id = provisioning.submit_launch(
-                chat_id=chat_id, plan=result["vm_plan"], request_id=chat_id.hex
+        # Persist the exact approved plan before consuming the graph interrupt.
+        if isinstance(request, ApprovePlan) and provisioning is not None and launch is None:
+            launch = provisioning.save_pending_launch(
+                chat_id=chat_id,
+                interrupt_id=request.interrupt_id,
+                launch=LaunchRecord(
+                    plan=paused_task.state.values["vm_plan"], review=pending.value["plan"]
+                ),
             )
-            reply.update(launch_status="accepted", resource_id=resource_id)
-        return reply
+
+        result = graph.invoke(Command(resume=answer), config)
+        if launch is not None and result.get("approval_status") == "approved":
+            return submit_approved_launch(provisioning, chat_id, request.interrupt_id, launch)
+        return format_reply(chat_id, result)
