@@ -1,133 +1,211 @@
-import boto3
+"""EC2-backed instance management for UniCompute."""
+
+import logging
 import os
+from dataclasses import dataclass
+from functools import lru_cache
+from uuid import NAMESPACE_URL, UUID, uuid5
+
+import boto3
 import dotenv
+from botocore.config import Config
+from botocore.exceptions import ClientError
 
-dotenv.load_dotenv('.env')
+log = logging.getLogger(__name__)
 
-session = boto3.Session(profile_name='unicompute', region_name='us-east-2')
-ssm_client = session.client('ssm')
-ec2_client = session.client('ec2')
+# Tags are how we map a UniCompute UUID and an owner onto an EC2 instance.
+TAG_RESOURCE = "unicompute:resource-id"
+TAG_OWNER = "unicompute:owner"
 
-def get_latest_amazon_linux_ami() -> str:
-    """Retrieve the latest Amazon Linux 2023 AMI ID from AWS Systems Manager Parameter Store."""
-    response = ssm_client.get_parameter(Name='/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64')
-    return response['Parameter']['Value']
+# EC2 resolves this SSM parameter to the latest AL2023 AMI at launch time.
+AMI_PARAM = "resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64"
+MIN_SSD_GB, MAX_SSD_GB = 8, 1024  # platform policy, adjust as needed
 
-def _describe_ec2_instance_type(instance_type: str) -> dict:
-    """Retrieve information about a specific EC2 instance type.
-    
-    Returns a dictionary containing the instance type, number of vCPUs, and memory size in MiB.
-    Returns empty dictionary if the instance type is not found.
-    """
-    response = ec2_client.describe_instance_types(InstanceTypes=[instance_type])
-    if 'InstanceTypes' in response and len(response['InstanceTypes']) > 0:
-        instance_info = response['InstanceTypes'][0]
-        return {
-            'InstanceType': instance_info['InstanceType'],
-            'vCPUs': instance_info['VCpuInfo']['DefaultVCpus'],
-            'MemoryMiB': instance_info['MemoryInfo']['SizeInMiB']
-        }
-    else:
-        print(f'No information found for instance type: {instance_type}')
-        return {}
+ACTIVE_STATES = ["pending", "running", "stopping", "stopped", "shutting-down"]
+TRANSIENT_CODES = {
+    "RequestLimitExceeded", "Throttling", "Unavailable", "ServiceUnavailable",
+    "InternalError", "InsufficientInstanceCapacity",
+}
+ACTION_CALLS = {
+    "start": "start_instances",
+    "stop": "stop_instances",
+    "reboot": "reboot_instances",
+    "terminate": "terminate_instances",
+}
 
-def _get_ebs_volume_size(volume_id: str) -> int:
-    """Retrieve the size of an EBS volume in GB given its volume ID."""
-    response = ec2_client.describe_volumes(VolumeIds=[volume_id])
-    if 'Volumes' in response and len(response['Volumes']) > 0:
-        volume_info = response['Volumes'][0]
-        return volume_info['Size']
-    else:
-        print(f'No information found for volume ID: {volume_id}')
-        return 0
 
-def _get_instance_storage_size(instance: dict) -> int:
-    """Calculate the total storage size in GB for an EC2 instance based on its block device mappings."""
-    if 'BlockDeviceMappings' in instance and len(instance['BlockDeviceMappings']) > 0:
-        total_storage = 0
-        for block_device in instance['BlockDeviceMappings']:
-            if 'Ebs' in block_device and 'VolumeId' in block_device['Ebs']:
-                total_storage += _get_ebs_volume_size(block_device['Ebs']['VolumeId'])
-        return total_storage
-    return 0
+class LaunchUnavailable(Exception):
+    """A launch failed for a temporary reason; retry the same approval."""
 
-def _list_ec2_instances() -> list:
-    """List all EC2 instances in the current AWS account and region, along with their details."""
-    response = ec2_client.describe_instances()
-    instances = []
-    for reservation in response['Reservations']:
-        for instance in reservation['Instances']:
-            instance_type_info = _describe_ec2_instance_type(instance['InstanceType'])
-            instances.append({
-                'InstanceId': instance['InstanceId'],
-                'State': instance['State']['Name'],
-                'PublicIpAddress': instance.get('PublicIpAddress', None),
-                'vCPUs': instance_type_info.get('vCPUs', None),
-                'MemoryMiB': instance_type_info.get('MemoryMiB', None),
-                'StorageGB': _get_instance_storage_size(instance),
-                'Platform': instance.get('PlatformDetails', None)
-            })
-    return instances
 
-def create_linux_ec2(ssd_gb) -> str | None:
-    """Create a new Amazon Linux 2023 EC2 instance with the specified SSD size in GB.
-    Returns the instance ID of the newly created instance, or None if creation failed."""
-    ami_id = get_latest_amazon_linux_ami()
-    
-    response = ec2_client.run_instances(
-        ImageId=ami_id,
-        InstanceType='t3.micro',
-        MinCount=1,
-        MaxCount=1,
-        KeyName=os.getenv('AWS_EC2_KEYNAME'),
-        SecurityGroupIds=[os.getenv('AWS_EC2_SECURITY_GROUP_ID')],
-        BlockDeviceMappings=[
-            {
-                'DeviceName': '/dev/xvda',
-                'Ebs': {
-                    'VolumeSize': ssd_gb,
-                    'VolumeType': 'gp3',
-                    'DeleteOnTermination': True
-                }
-            }
-        ]
+class InstanceStateError(Exception):
+    """The instance's current state does not allow the requested action."""
+
+
+@dataclass(frozen=True)
+class Instance:
+    """Fields shown on the dashboard."""
+    id: UUID
+    name: str
+    region: str
+    status: str
+    vcpus: int | None
+    memory_mib: int | None
+    storage_gb: int
+
+
+@lru_cache(maxsize=1)
+def get_ec2_client():
+    """Create the EC2 client on first use so importing this module never touches AWS."""
+    dotenv.load_dotenv()  # local .env only; does not override real environment variables
+    session = boto3.Session(
+        profile_name=os.getenv("UNICOMPUTE_AWS_PROFILE"),  # unset in production -> IAM role
+        region_name=os.getenv("AWS_REGION", "us-east-2"),
     )
-    
-    instance_id = response['Instances'][0]['InstanceId']
-    if not instance_id:
-        print('Failed to create EC2 instance')
-        return None
-    print(f'Created EC2 instance with ID: {instance_id}')
-    return instance_id
+    return session.client("ec2", config=Config(retries={"mode": "standard", "max_attempts": 5}))
 
-def pause_ec2(instance_id: str) -> dict:
-    """Pause (stop) an EC2 instance given its instance ID.
-    Returns the response from the stop_instances API call."""
-    response = ec2_client.stop_instances(InstanceIds=[instance_id])
-    print(f'Paused EC2 instance with ID: {instance_id}')
-    return response
 
-def resume_ec2(instance_id: str) -> dict:
-    """Resume (start) an EC2 instance given its instance ID.
-    Returns the response from the start_instances API call."""
-    response = ec2_client.start_instances(InstanceIds=[instance_id])
-    print(f'Resumed EC2 instance with ID: {instance_id}')
-    return response
+def resource_id_for(chat_id: UUID, interrupt_id: str) -> UUID:
+    """Derive a stable resource ID per approval so launch retries return the same UUID."""
+    return uuid5(NAMESPACE_URL, f"unicompute:{chat_id}:{interrupt_id}")
 
-def reboot_ec2(instance_id: str) -> dict:
-    """Reboot an EC2 instance given its instance ID.
-    Returns the response from the reboot_instances API call."""
-    response = ec2_client.reboot_instances(InstanceIds=[instance_id])
-    print(f'Rebooted EC2 instance with ID: {instance_id}')
-    return response
 
-def terminate_ec2(instance_id: str) -> dict:
-    """Terminate an EC2 instance given its instance ID.
-    Returns the response from the terminate_instances API call."""
-    response = ec2_client.terminate_instances(InstanceIds=[instance_id])
-    print(f'Terminated EC2 instance with ID: {instance_id}')
-    return response
+def _tag(instance: dict, key: str) -> str | None:
+    return next((t["Value"] for t in instance.get("Tags", []) if t["Key"] == key), None)
 
-# instance_id = create_linux_ec2(ssd_gb=16)
-list_of_instances = _list_ec2_instances()
-print(list_of_instances)
+
+def _chunks(items: list, size: int = 100):
+    for start in range(0, len(items), size):
+        yield items[start:start + size]
+
+
+# Instance type specs never change, so cache them for the life of the process.
+_TYPE_SPECS: dict[str, tuple[int, int]] = {}  # type -> (vCPUs, MiB)
+
+
+class Ec2InstanceService:
+    """Implements the API's InstanceService, scoped to a single user."""
+
+    def __init__(self, owner_id: str, client=None):
+        self.owner_id = owner_id
+        self.ec2 = client or get_ec2_client()
+        self.region = self.ec2.meta.region_name
+
+    def _find(self, resource_id: UUID | None = None) -> list[dict]:
+        """Return this owner's non-terminated instances, optionally just one."""
+        filters = [
+            {"Name": f"tag:{TAG_OWNER}", "Values": [self.owner_id]},
+            {"Name": "instance-state-name", "Values": ACTIVE_STATES},
+        ]
+        if resource_id is not None:
+            filters.append({"Name": f"tag:{TAG_RESOURCE}", "Values": [str(resource_id)]})
+        found = []
+        for page in self.ec2.get_paginator("describe_instances").paginate(Filters=filters):
+            for reservation in page["Reservations"]:
+                found.extend(reservation["Instances"])
+        return found
+
+    def _type_specs(self, types: set[str]) -> dict[str, tuple[int, int]]:
+        """Look up (vCPUs, MiB) for instance types, calling EC2 only for uncached ones."""
+        missing = [t for t in types if t not in _TYPE_SPECS]
+        for chunk in _chunks(missing):
+            for page in self.ec2.get_paginator("describe_instance_types").paginate(InstanceTypes=chunk):
+                for spec in page["InstanceTypes"]:
+                    _TYPE_SPECS[spec["InstanceType"]] = (
+                        spec["VCpuInfo"]["DefaultVCpus"], spec["MemoryInfo"]["SizeInMiB"],
+                    )
+        return {t: _TYPE_SPECS[t] for t in types if t in _TYPE_SPECS}
+
+    def _volume_sizes(self, volume_ids: list[str]) -> dict[str, int]:
+        """Look up EBS sizes in GiB in batches (a filter ignores volumes that no longer exist)."""
+        sizes = {}
+        for chunk in _chunks(volume_ids):
+            filters = [{"Name": "volume-id", "Values": chunk}]
+            for page in self.ec2.get_paginator("describe_volumes").paginate(Filters=filters):
+                for volume in page["Volumes"]:
+                    sizes[volume["VolumeId"]] = volume["Size"]
+        return sizes
+
+    def list_instances(self) -> list[Instance]:
+        found = [i for i in self._find() if _tag(i, TAG_RESOURCE) is not None]
+        specs = self._type_specs({i["InstanceType"] for i in found})
+        volume_ids = [
+            m["Ebs"]["VolumeId"]
+            for i in found for m in i.get("BlockDeviceMappings", []) if "Ebs" in m
+        ]
+        sizes = self._volume_sizes(volume_ids)
+
+        summaries = []
+        for item in found:
+            vcpus, memory_mib = specs.get(item["InstanceType"], (None, None))
+            storage_gb = sum(
+                sizes.get(m["Ebs"]["VolumeId"], 0)
+                for m in item.get("BlockDeviceMappings", []) if "Ebs" in m
+            )
+            summaries.append(Instance(
+                id=UUID(_tag(item, TAG_RESOURCE)),
+                name=_tag(item, "Name") or item["InstanceId"],
+                region=self.region,
+                status=item["State"]["Name"],
+                vcpus=vcpus,
+                memory_mib=memory_mib,
+                storage_gb=storage_gb,
+            ))
+        return summaries
+
+    def submit_action(self, instance_id: UUID, action: str) -> bool:
+        """Return False if the instance doesn't exist or isn't owned by this user."""
+        found = self._find(instance_id)
+        if not found:
+            return False
+        ec2_id = found[0]["InstanceId"]
+        try:
+            getattr(self.ec2, ACTION_CALLS[action])(InstanceIds=[ec2_id])
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] == "IncorrectInstanceState":
+                raise InstanceStateError(f"Cannot {action} an instance in its current state.") from exc
+            raise
+        log.info("Submitted %s for %s (%s)", action, instance_id, ec2_id)
+        return True
+
+    def launch(
+        self, *, resource_id: UUID, name: str, ssd_gb: int, request_id: str,
+        instance_type: str = "t3.micro",
+    ) -> UUID:
+        """Launch an instance. request_id is the EC2 ClientToken, so retries never duplicate it."""
+        if not MIN_SSD_GB <= ssd_gb <= MAX_SSD_GB:
+            raise ValueError(f"ssd_gb must be between {MIN_SSD_GB} and {MAX_SSD_GB}.")
+        tags = [
+            {"Key": "Name", "Value": name},
+            {"Key": TAG_RESOURCE, "Value": str(resource_id)},
+            {"Key": TAG_OWNER, "Value": self.owner_id},
+        ]
+        params = {
+            "ImageId": AMI_PARAM,
+            "InstanceType": instance_type,
+            "MinCount": 1,
+            "MaxCount": 1,
+            "ClientToken": request_id,
+            "MetadataOptions": {"HttpTokens": "required"},  # require IMDSv2
+            "BlockDeviceMappings": [{
+                "DeviceName": "/dev/xvda",
+                "Ebs": {"VolumeSize": ssd_gb, "VolumeType": "gp3",
+                        "DeleteOnTermination": True, "Encrypted": True},
+            }],
+            "TagSpecifications": [
+                {"ResourceType": "instance", "Tags": tags},
+                {"ResourceType": "volume", "Tags": tags},
+            ],
+        }
+        if key_name := os.getenv("AWS_EC2_KEYNAME"):
+            params["KeyName"] = key_name
+        if group_id := os.getenv("AWS_EC2_SECURITY_GROUP_ID"):
+            params["SecurityGroupIds"] = [group_id]
+        try:
+            self.ec2.run_instances(**params)
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] in TRANSIENT_CODES:
+                raise LaunchUnavailable("EC2 launch temporarily unavailable.") from exc
+            raise
+        log.info("Launched %s for owner %s", resource_id, self.owner_id)
+        return resource_id
