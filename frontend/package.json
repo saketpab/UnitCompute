@@ -1,0 +1,19 @@
+{
+  "name": "unicompute-ui-prototype",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build && node scripts/prepare-sites-build.mjs",
+    "test:sites": "node --test tests/sites-worker.test.mjs",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@tabler/icons-webfont": "^3.35.0",
+    "@fontsource/inter": "^5.2.0"
+  },
+  "devDependencies": {
+    "vite": "^7.2.0"
+  }
+}
