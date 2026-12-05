@@ -1,15 +1,23 @@
 """HTTP entry point for UniCompute."""
 
+from contextlib import asynccontextmanager, nullcontext
+from datetime import datetime
 from os import getenv
 from threading import Lock
 from typing import Annotated, Callable, Literal, Protocol
 from uuid import UUID, uuid4
 
-from fastapi import Depends, FastAPI, HTTPException, Response
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import JSONResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from psycopg import Error as PostgresError
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, StringConstraints
 
 from agent.models import VMPlan
+from auth import get_auth, get_bearer_token, router as auth_router
+from persistence import ChatNotFound, LaunchConflict, OwnerStore, PostgresStore, TurnConflict
 
 # Allow browser requests from the frontend origins configured for this server.
 def configure_cors(application: FastAPI) -> None:
@@ -23,16 +31,69 @@ def configure_cors(application: FastAPI) -> None:
             CORSMiddleware,
             allow_origins=origins,
             allow_methods=["GET", "POST"],
-            allow_headers=["Content-Type"],
+            allow_headers=["Authorization", "Content-Type"],
         )
 
 
-app = FastAPI(title="UniCompute")
+@asynccontextmanager
+async def lifespan(application: FastAPI):
+    try:
+        yield
+    finally:
+        if pool := getattr(application.state, "checkpoint_pool", None):
+            pool.close()
+            del application.state.checkpoint_pool
+        if hasattr(application.state, "graph"):
+            del application.state.graph
+
+
+app = FastAPI(title="UniCompute", lifespan=lifespan)
 configure_cors(app)
+app.include_router(auth_router)
+
+
+@app.exception_handler(PostgresError)
+async def database_unavailable(_request: Request, _error: PostgresError) -> JSONResponse:
+    return JSONResponse({"detail": "PostgreSQL is unavailable."}, status_code=503)
+
+
+@app.exception_handler(ChatNotFound)
+async def missing_chat(_request: Request, _error: ChatNotFound) -> JSONResponse:
+    return JSONResponse({"detail": "Chat not found."}, status_code=404)
+
+
+@app.exception_handler(TurnConflict)
+@app.exception_handler(LaunchConflict)
+async def conflict(_request: Request, _error: Exception) -> JSONResponse:
+    return JSONResponse({"detail": "This reply conflicts with a saved turn."}, status_code=409)
+
 graph_lock = Lock()
 # Requests for the same chat share a lock while checking and resuming a checkpoint.
 chat_locks = tuple(Lock() for _ in range(64))
-MessageText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+MessageText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=8000)]
+_bearer = HTTPBearer(auto_error=False)
+
+
+def demo_mode() -> bool:
+    # A configured database always requires a verified account, even if demo mode was left on.
+    return not getenv("DATABASE_URL") and getenv("UNICOMPUTE_LOCAL_CHAT_DEMO") == "1"
+
+
+def get_owner(
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
+) -> OwnerStore | None:
+    if not (dsn := getenv("DATABASE_URL")):
+        return None
+    token = get_bearer_token(credentials)
+    identity = get_auth().identity(token)
+    store = PostgresStore(dsn)
+    return store.for_owner(store.ensure_user(
+        issuer=identity.issuer, subject=identity.subject, email=identity.email, name=identity.name,
+    ))
+
+
+OwnerDependency = Annotated[OwnerStore | None, Depends(get_owner)]
+
 
 
 # Validate the initial prompt that starts a chat.
@@ -146,8 +207,8 @@ ProvisioningServiceDependency = Annotated[
 
 
 # Provide a caller-scoped ownership check once authentication is connected.
-def get_chat_ownership() -> Callable[[UUID], bool] | None:
-    return None
+def get_chat_ownership(owner: OwnerDependency) -> Callable[[UUID], bool] | None:
+    return owner.owns_chat if owner is not None else None
 
 
 ChatOwnershipDependency = Annotated[
@@ -178,7 +239,7 @@ class InstanceService(Protocol):
 
 
 # Provide the service through FastAPI dependency injection once it is wired up.
-def get_instance_service() -> InstanceService:
+def get_instance_service(_owner: OwnerDependency) -> InstanceService:
     raise HTTPException(status_code=503, detail="Instance management is not configured.")
 
 
@@ -220,7 +281,18 @@ def get_graph():
     with graph_lock:
         if not hasattr(app.state, "graph"):
             try:
-                app.state.graph = build_graph()
+                if dsn := getenv("DATABASE_URL"):
+                    from agent.checkpointing import create_postgres_checkpointer
+
+                    pool, saver = create_postgres_checkpointer(dsn)
+                    try:
+                        app.state.graph = build_graph(checkpointer=saver)
+                    except BaseException:
+                        pool.close()
+                        raise
+                    app.state.checkpoint_pool = pool
+                else:
+                    app.state.graph = build_graph()
             except KeyError as exc:
                 if exc.args != ("GOOGLE_API_KEY",):
                     raise
@@ -238,14 +310,61 @@ def health() -> dict[str, str]:
 
 @app.post("/api/chats", status_code=201, response_model=InitialReply)
 # Start a new agent conversation and return its first reply.
-def create_chat(request: ChatRequest) -> dict:
+def create_chat(request: ChatRequest, owner: OwnerDependency) -> dict:
+    if owner is None and not demo_mode():
+        raise HTTPException(503, "Chat persistence is not configured.")
     # LangGraph uses the chat ID to keep each conversation's checkpoints separate.
     chat_id = uuid4()
     result = get_graph().invoke(
         {"user_request": request.message},
         {"configurable": {"thread_id": str(chat_id)}},
     )
-    return format_reply(chat_id, result)
+    reply = format_reply(chat_id, result)
+    if owner is not None:
+        owner.create_chat(chat_id, request.message, jsonable_encoder(reply))
+    return reply
+
+
+class ChatSummaryResponse(BaseModel):
+    id: UUID
+    title: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class ChatMessageResponse(BaseModel):
+    id: UUID
+    role: Literal["user", "assistant"]
+    content: str
+    created_at: datetime
+
+
+class ChatHistoryResponse(BaseModel):
+    messages: list[ChatMessageResponse]
+    pending: MissingDetail | PlanReview | None = None
+
+
+def persistent_owner(owner: OwnerStore | None) -> OwnerStore:
+    if owner is None:
+        raise HTTPException(503, "Chat persistence is not configured.")
+    return owner
+
+
+@app.get("/api/chats", response_model=list[ChatSummaryResponse])
+def list_chats(owner: OwnerDependency):
+    return persistent_owner(owner).list_chats()
+
+
+@app.get("/api/chats/{chat_id}", response_model=ChatHistoryResponse)
+def chat_history(chat_id: UUID, owner: OwnerDependency):
+    messages = persistent_owner(owner).get_messages(chat_id)
+    if messages is None:
+        raise ChatNotFound()
+    graph = get_graph()
+    snapshot = graph.get_state({"configurable": {"thread_id": str(chat_id)}})
+    interrupts = [pending for task in snapshot.tasks for pending in task.interrupts]
+    pending = format_reply(chat_id, {"__interrupt__": interrupts}) if interrupts else None
+    return {"messages": messages, "pending": pending}
 
 
 # Convert a LangGraph result into the JSON response the frontend expects.
@@ -288,18 +407,38 @@ def continue_chat(
     request: Annotated[Clarify | RevisePlan | ApprovePlan, Field(discriminator="action")],
     provisioning: ProvisioningServiceDependency,
     owns_chat: ChatOwnershipDependency,
+    owner: OwnerDependency,
 ) -> dict:
     from langgraph.types import Command
 
     # Only an explicitly enabled local demo can proceed without an ownership provider.
     if owns_chat is None:
-        if provisioning is not None or getenv("UNICOMPUTE_LOCAL_CHAT_DEMO") != "1":
+        if provisioning is not None or not demo_mode():
             raise HTTPException(status_code=503, detail="Chat ownership is not configured.")
     elif not owns_chat(chat_id):
         raise HTTPException(status_code=404, detail="Chat not found.")
 
     config = {"configurable": {"thread_id": str(chat_id)}}
-    with chat_locks[chat_id.int % len(chat_locks)]:
+    request_payload = request.model_dump(mode="json")
+    owned_lock = owner.lock_chat(chat_id) if owner is not None else nullcontext()
+    with chat_locks[chat_id.int % len(chat_locks)], owned_lock:
+        if owner is not None and (previous := owner.get_turn(chat_id, request.interrupt_id)):
+            if previous.request != request_payload:
+                raise TurnConflict()
+            return previous.reply
+
+        def retain(reply: dict) -> dict:
+            if owner is None:
+                return reply
+            user_text = (
+                request.message if isinstance(request, Clarify)
+                else request.changes if isinstance(request, RevisePlan)
+                else "Approve plan"
+            )
+            return owner.save_turn(
+                chat_id, request.interrupt_id, request_payload, jsonable_encoder(reply), user_text,
+            ).reply
+
         launch = (
             provisioning.get_launch(chat_id=chat_id, interrupt_id=request.interrupt_id)
             if provisioning is not None else None
@@ -307,7 +446,7 @@ def continue_chat(
         if launch is not None and not isinstance(request, ApprovePlan):
             raise HTTPException(status_code=409, detail="This plan was already approved.")
         if launch is not None and launch.resource_id is not None:
-            return submit_approved_launch(provisioning, chat_id, request.interrupt_id, launch)
+            return retain(submit_approved_launch(provisioning, chat_id, request.interrupt_id, launch))
 
         graph = get_graph()
         snapshot = graph.get_state(config, subgraphs=provisioning is not None)
@@ -319,7 +458,13 @@ def continue_chat(
         )
         # A saved approval can still be submitted if its graph already advanced or expired.
         if launch is not None and paused_task is None:
-            return submit_approved_launch(provisioning, chat_id, request.interrupt_id, launch)
+            return retain(submit_approved_launch(provisioning, chat_id, request.interrupt_id, launch))
+        if (owner is not None and provisioning is None and isinstance(request, ApprovePlan)
+                and paused_task is None and snapshot.values.get("approval_status") == "approved"):
+            saved = owner.get_launch(chat_id=chat_id, interrupt_id=request.interrupt_id)
+            if saved is not None:
+                return retain({"chat_id": chat_id, "type": "approved", "plan": saved.review,
+                               "launch_status": "not_configured", "resource_id": None})
         if not snapshot.values:
             raise HTTPException(status_code=404, detail="Chat not found.")
 
@@ -335,17 +480,26 @@ def continue_chat(
         else:
             raise HTTPException(status_code=409, detail="That action does not match the current question.")
 
-        # Persist the exact approved plan before consuming the graph interrupt.
-        if isinstance(request, ApprovePlan) and provisioning is not None and launch is None:
-            launch = provisioning.save_pending_launch(
-                chat_id=chat_id,
-                interrupt_id=request.interrupt_id,
-                launch=LaunchRecord(
-                    plan=paused_task.state.values["vm_plan"], review=pending.value["plan"]
-                ),
-            )
+        # Record the exact approval before advancing, even with cloud launch disabled.
+        if isinstance(request, ApprovePlan) and launch is None:
+            if provisioning is not None:
+                launch = provisioning.save_pending_launch(
+                    chat_id=chat_id, interrupt_id=request.interrupt_id,
+                    launch=LaunchRecord(
+                        plan=paused_task.state.values["vm_plan"], review=pending.value["plan"]
+                    ),
+                )
+            elif owner is not None:
+                # Ask for nested state only at an actual approval, not on every turn.
+                approval = graph.get_state(config, subgraphs=True)
+                task = next(t for t in approval.tasks
+                            if any(i.id == request.interrupt_id for i in t.interrupts))
+                owner.save_pending_launch(
+                    chat_id=chat_id, interrupt_id=request.interrupt_id,
+                    plan=task.state.values["vm_plan"], review=pending.value["plan"],
+                )
 
         result = graph.invoke(Command(resume=answer), config)
         if launch is not None and result.get("approval_status") == "approved":
-            return submit_approved_launch(provisioning, chat_id, request.interrupt_id, launch)
-        return format_reply(chat_id, result)
+            return retain(submit_approved_launch(provisioning, chat_id, request.interrupt_id, launch))
+        return retain(format_reply(chat_id, result))

@@ -2,19 +2,51 @@
 
 The frontend sends the user's prompt to FastAPI. FastAPI calls the existing agent in `agent/` through the graph assembled in `run_agent.py`, then returns JSON for the frontend to display.
 
-## Run locally
+## Run the backend
 
-From the repository root, install the dependencies in your Python environment and start the server:
+Install the dependencies with `python -m pip install -r requirements.txt`. Then choose
+one of these modes:
 
-```sh
-python -m pip install -r requirements.txt
-export UNICOMPUTE_LOCAL_CHAT_DEMO=1
-python -m uvicorn api:app --reload
-```
+- **Authenticated backend:** configure `DATABASE_URL`, `SUPABASE_URL`,
+  `SUPABASE_PUBLISHABLE_KEY`, and `GOOGLE_API_KEY` in the process environment
+  (see [database setup](database.md)). Start with `python -m uvicorn api:app`.
+  Authenticated mode never falls back to anonymous access.
+- **Loopback demo:** if you only need to show the planning flow, leave `DATABASE_URL`
+  unset, set `UNICOMPUTE_LOCAL_CHAT_DEMO=1` and `GOOGLE_API_KEY`, and start
+  Uvicorn on its default loopback address. There is no persistence, login or cloud
+  provisioning in this mode. Do not expose it over the network.
 
-Set `GOOGLE_API_KEY` in your environment or in the repository's local `.env` file to try the agent. Keep the key on the backend. Open [interactive API docs](http://127.0.0.1:8000/docs), select an endpoint, and choose **Try it out**. Use `GET /health` to confirm the server responds with `{"status":"ok"}`.
+`GET /health` reports that the process is up, not that external services are
+reachable. The interactive API docs are at `/docs`.
 
-`UNICOMPUTE_LOCAL_CHAT_DEMO=1` enables unauthenticated follow-ups on a local server with provisioning disabled. For a shared deployment, supply a caller-scoped ownership check from `get_chat_ownership()`. Every follow-up checks chat ownership before accessing the checkpoint or launch record. Without an ownership provider, follow-ups return HTTP 503 unless the local demo is enabled. A denied check returns HTTP 404.
+## Authenticate app users
+
+This is the app login, not the team’s Supabase dashboard login. In a real deployment
+serve the application over HTTPS. The frontend should send
+`Authorization: Bearer <access_token>` on app-data calls.
+
+| Endpoint | JSON body or header | Result |
+| --- | --- | --- |
+| `POST /api/auth/signup` | `email`, `password` | 202; check `email_confirmation_required` before expecting a session |
+| `POST /api/auth/login` | `email`, `password` | Access token, refresh token, expiration |
+| `POST /api/auth/refresh` | `refresh_token` | Updated credentials; replace the old pair |
+| `GET /api/auth/me` | Bearer | Verified user identity |
+| `POST /api/auth/logout` | Bearer | 204; clears the current session on the provider |
+
+Discard the tokens on logout. An already-issued access token can remain valid
+until it expires. Never log tokens or put database credentials in the frontend.
+Hosted Supabase email confirmation stays enabled. Before a demo, confirm a test
+account in the test project, or set up a proper sender for outside addresses.
+
+## Retrieve saved chats
+
+`GET /api/chats` lists the signed-in user’s chats, latest first.
+`GET /api/chats/{chat_id}` returns `messages` in display order and the current
+`pending` prompt (or null). A different user receives 404. The saved graph can
+resume a pending clarification after the API process restarts. Repeating an
+identical saved follow-up returns the saved reply; a different reply for the
+same interrupt returns 409. This is not a guarantee that an interruption between
+a graph write and a transcript write will be recovered automatically.
 
 ## Start a conversation
 
@@ -70,7 +102,7 @@ The agent may ask another question or return a plan for review. An abbreviated p
 {"action":"approve","interrupt_id":"example-revised-plan-id"}
 ```
 
-Approval submits the approved plan for launch in the same request when a provisioning service is configured. If submission returns HTTP 503, retry the same approval with the same `chat_id` and `interrupt_id`. Once accepted, the same request returns the existing resource ID. The final response includes `"type":"approved"`, the `chat_id`, the approved `plan`, and these launch fields:
+Approval submits the approved plan for launch in the same request when a provisioning service is configured. If submission returns HTTP 503, retry the same approval with the same `chat_id` and `interrupt_id`. Once a configured provider accepts it, the same request returns the existing resource ID. Current main has no enabled provider; an approved plan is stored without launching an instance. The final response includes `"type":"approved"`, the `chat_id`, the approved `plan`, and these launch fields:
 
 | Launch status | Resource ID | What to display |
 | --- | --- | --- |
@@ -88,7 +120,7 @@ Approval submits the approved plan for launch in the same request when a provisi
 
 Keep the latest reply for each chat so the controls send its current `interrupt_id`. A 409 means the reply is stale, the chat is complete, or the action does not match what the agent is waiting for. A 404 means the chat was not found. A 422 means the request failed validation. A 503 means the agent is missing its Gemini configuration.
 
-The API currently uses in-memory checkpoints and is intended for local development. Restarting the server clears chats.
+The authenticated backend stores transcripts and graph checkpoints in PostgreSQL. The explicit loopback demo uses memory instead.
 
 ## Connect a browser frontend
 
@@ -128,4 +160,4 @@ Provide a caller-scoped `ProvisioningService` from `get_provisioning_service()` 
 - `get_launch()` loads the record and its resource ID, if accepted, so a retry can recover even after the graph checkpoint is gone.
 - `submit_launch()` uses the saved plan and stable `request_id`. Deduplicate submissions in storage and at AWS, including concurrent calls or a lost response. Persist the resource ID before returning it and record the AWS ID and status for the dashboard. Raise `LaunchUnavailable` for a retryable submission failure.
 
-The API tests use fake storage and provisioning. Recovery after a process restart depends on a durable implementation of this interface.
+The signed-in flow is tested against disposable PostgreSQL with a deterministic model. Provider contract tests use doubles. A live EC2 adapter and its permissions must be reviewed and deployed separately before the instance routes or live launch are enabled.

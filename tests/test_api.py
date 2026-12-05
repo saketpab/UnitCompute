@@ -24,7 +24,7 @@ def test_cors_preflight(monkeypatch):
     api.configure_cors(application)
     headers = {
         "Access-Control-Request-Method": "POST",
-        "Access-Control-Request-Headers": "content-type",
+        "Access-Control-Request-Headers": "content-type, authorization",
     }
 
     with TestClient(application) as client:
@@ -115,6 +115,7 @@ def test_followups_require_ownership(monkeypatch):
 @pytest.mark.parametrize("launch_enabled,lose_checkpoint", [(False, False), (True, False), (True, True)])
 # Verify the full chat workflow both with and without a configured provisioning service.
 def test_chat_clarify_revise_and_approve(monkeypatch, launch_enabled, lose_checkpoint):
+    monkeypatch.setenv("UNICOMPUTE_LOCAL_CHAT_DEMO", "1")
     workflow = build_create_ec2_workflow(CannedTranslator(), RequirementChecker(), PlanBuilder())
     graph = build_agent_graph(
         CreateRouter(), workflow, checkpointer=create_development_checkpointer()
