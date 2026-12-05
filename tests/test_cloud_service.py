@@ -1,10 +1,13 @@
 """Persistent VM lifecycle and a stubbed EC2 loss-of-response test."""
 
+import json
 import os
 from types import SimpleNamespace
 from uuid import uuid4
 
 from botocore.exceptions import EndpointConnectionError
+from fastapi import Header, HTTPException
+from fastapi.testclient import TestClient
 import psycopg
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
@@ -12,6 +15,7 @@ import pytest
 
 from agent.mappings import OPERATING_SYSTEM_TO_IMAGE_PARAMETER
 from agent.models import VMPlan
+import api
 import cloud_service
 from cloud_service import CloudPlanError, CloudService, CloudStateError, CloudUnavailable
 from database import migrate
@@ -103,7 +107,7 @@ def test_aws_reconciles_an_ambiguous_response_and_preserves_the_approved_plan(st
     class FakeEC2:
         instance = None
         launch_calls = []
-        stop_calls = []
+        action_calls = []
 
         def describe_images(self, **kwargs):
             assert kwargs == {"ImageIds": ["ami-0123456789abcdef0"]}
@@ -131,9 +135,21 @@ def test_aws_reconciles_an_ambiguous_response_and_preserves_the_approved_plan(st
             }
             raise EndpointConnectionError(endpoint_url="https://example.test/stub")
 
+        def set_state(self, action, kwargs, state):
+            self.action_calls.append((action, kwargs))
+            self.instance["State"]["Name"] = state
+
         def stop_instances(self, **kwargs):
-            self.stop_calls.append(kwargs)
-            self.instance["State"]["Name"] = "stopping"
+            self.set_state("stop", kwargs, "stopping")
+
+        def start_instances(self, **kwargs):
+            self.set_state("start", kwargs, "pending")
+
+        def reboot_instances(self, **kwargs):
+            self.set_state("reboot", kwargs, "running")
+
+        def terminate_instances(self, **kwargs):
+            self.set_state("terminate", kwargs, "shutting-down")
 
     class FakeSSM:
         calls = []
@@ -172,14 +188,63 @@ def test_aws_reconciles_an_ambiguous_response_and_preserves_the_approved_plan(st
     assert sent["BlockDeviceMappings"][0]["Ebs"]["VolumeSize"] == both.plan.disk_gb
     with psycopg.connect(store.dsn) as conn:
         assert conn.execute("SELECT provider_resource_id FROM resources").fetchall() == [(native,)]
-    [instance] = service.list_instances()
-    assert instance.id == rid and not instance.simulated
-    assert service.submit_action(rid, "stop")
-    assert ec2.stop_calls == [{"InstanceIds": [native]}]
-    assert service.list_instances()[0].status == "stopping"
+    monkeypatch.setenv("UNICOMPUTE_CLOUD_MODE", "aws")
+    monkeypatch.setenv("UNICOMPUTE_AWS_ACCOUNT_ID", "123456789012")
+    monkeypatch.setenv("UNICOMPUTE_AWS_NETWORKS", json.dumps({"us-east-2": network}))
+    bob = owner(store, "bob")
+
+    def test_owner(authorization: str | None = Header(default=None)):
+        if authorization == "Bearer alice":
+            return alice
+        if authorization == "Bearer bob":
+            return bob
+        raise HTTPException(status_code=401)
+
+    def read_state():
+        with psycopg.connect(store.dsn) as conn:
+            return conn.execute(
+                "SELECT status FROM resources WHERE id=%s AND user_id=%s",
+                (rid, alice.owner_id),
+            ).fetchone()[0]
+
+    # The HTTP boundary invokes the real AWS adapter and PostgreSQL store.
+    # Only the EC2/SSM SDK clients and identity fixture are replaced.
+    with monkeypatch.context() as ctx:
+        ctx.setitem(api.app.dependency_overrides, api.get_owner, test_owner)
+        with TestClient(api.app) as client:
+            instances = "/api/instances"
+            path = f"{instances}/{rid}/actions"
+            a = {"Authorization": "Bearer alice"}
+            b = {"Authorization": "Bearer bob"}
+            assert client.get(instances).status_code == 401
+            assert client.get(instances, headers=b).json() == []
+            assert client.post(path, json={"action": "terminate"}, headers=b).status_code == 404
+            assert ec2.action_calls == []
+            response = client.get(instances, headers=a)
+            assert response.status_code == 200
+            [summary] = response.json()
+            assert summary["id"] == str(rid)
+            assert summary["provider"] == "aws" and summary["simulated"] is False
+
+            for action, before, after in (
+                ("stop", "running", "stopping"),
+                ("start", "stopped", "pending"),
+                ("reboot", "running", "running"),
+                ("terminate", "running", "shutting-down"),
+            ):
+                ec2.instance["State"]["Name"] = before
+                response = client.post(path, json={"action": action}, headers=a)
+                assert response.status_code == 202
+                assert ec2.action_calls[-1] == (action, {"InstanceIds": [native]})
+                assert read_state() == after
+
+            ec2.instance["State"]["Name"] = "terminated"
+            assert client.get(instances, headers=a).json() == []
+            assert read_state() == "terminated"
+
     ec2.instance["Tags"] = [{"Key": "Name", "Value": "incorrect ownership"}]
     with pytest.raises(CloudUnavailable):
-        service.submit_action(rid, "start")
+        service._aws_lookup(rid, "us-east-2", native)
     with pytest.raises(CloudUnavailable):
         CloudService(alice, "simulated").get_launch(**key)
 
