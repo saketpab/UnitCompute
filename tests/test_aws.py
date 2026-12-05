@@ -1,4 +1,4 @@
-"""Tests for aws.py. Uses moto to fake EC2, so no AWS account is needed."""
+"""Tests for instance_service.py. Uses moto to fake EC2, so no AWS account is needed."""
 
 from unittest.mock import MagicMock
 from uuid import uuid4
@@ -12,6 +12,7 @@ from aws import (
     Ec2InstanceService,
     InstanceStateError,
     LaunchUnavailable,
+    UnsupportedOS,
     resource_id_for,
 )
 
@@ -32,10 +33,11 @@ def ec2():
     return boto3.client("ec2", region_name="us-east-2")
 
 
-def launch(ec2, owner="alice", name="vm", ssd_gb=16, request_id=None):
+def launch(ec2, owner="alice", name="vm", ssd_gb=16, request_id=None, os_name="ubuntu"):
     service = Ec2InstanceService(owner, client=ec2)
     resource_id = service.launch(
-        resource_id=uuid4(), name=name, ssd_gb=ssd_gb, request_id=request_id or uuid4().hex
+        resource_id=uuid4(), name=name, ssd_gb=ssd_gb,
+        request_id=request_id or uuid4().hex, os_name=os_name,
     )
     return service, resource_id
 
@@ -53,6 +55,19 @@ def test_launched_instance_is_listed_with_specs(ec2):
     assert item.status in {"pending", "running"}
     assert (item.vcpus, item.memory_mib) == (2, 1024)  # t3.micro
     assert item.storage_gb == 16
+
+
+# moto keeps the "resolve:ssm:" image string as-is, so this checks our code path only.
+def test_windows_instance_launches_and_is_listed(ec2):
+    service, resource_id = launch(ec2, name="win", ssd_gb=30, os_name="windows")
+    [item] = service.list_instances()
+    assert item.id == resource_id
+    assert item.name == "win"
+    assert item.status in {"pending", "running"}
+    assert (item.vcpus, item.memory_mib) == (2, 4096)  # t3.medium default for Windows
+    assert item.storage_gb == 30
+    [raw] = ec2.describe_instances()["Reservations"][0]["Instances"]
+    assert raw["InstanceType"] == "t3.medium"
 
 
 def test_list_is_scoped_to_owner(ec2):
@@ -87,7 +102,7 @@ def test_launch_passes_request_id_as_client_token():
     ec2 = MagicMock()
     ec2.meta.region_name = "us-east-2"
     service = Ec2InstanceService("alice", client=ec2)
-    service.launch(resource_id=uuid4(), name="vm", ssd_gb=8, request_id="same-token")
+    service.launch(resource_id=uuid4(), name="vm", ssd_gb=8, request_id="same-token", os_name="ubuntu")
     assert ec2.run_instances.call_args.kwargs["ClientToken"] == "same-token"
 
 
@@ -103,7 +118,7 @@ def test_transient_launch_error_becomes_launch_unavailable():
     ec2.run_instances.side_effect = client_error("RequestLimitExceeded")
     service = Ec2InstanceService("alice", client=ec2)
     with pytest.raises(LaunchUnavailable):
-        service.launch(resource_id=uuid4(), name="vm", ssd_gb=8, request_id="t")
+        service.launch(resource_id=uuid4(), name="vm", ssd_gb=8, request_id="t", os_name="ubuntu")
 
 
 def test_non_transient_launch_error_propagates():
@@ -112,7 +127,7 @@ def test_non_transient_launch_error_propagates():
     ec2.run_instances.side_effect = client_error("UnauthorizedOperation")
     service = Ec2InstanceService("alice", client=ec2)
     with pytest.raises(ClientError):
-        service.launch(resource_id=uuid4(), name="vm", ssd_gb=8, request_id="t")
+        service.launch(resource_id=uuid4(), name="vm", ssd_gb=8, request_id="t", os_name="ubuntu")
 
 
 def test_incorrect_state_becomes_instance_state_error(monkeypatch):
@@ -123,6 +138,36 @@ def test_incorrect_state_becomes_instance_state_error(monkeypatch):
     monkeypatch.setattr(service, "_find", lambda rid=None: [{"InstanceId": "i-123"}])
     with pytest.raises(InstanceStateError):
         service.submit_action(uuid4(), "start")
+
+
+@pytest.mark.parametrize("os_name", ["ubuntu", "Ubuntu", "windows", "WINDOWS"])
+def test_supported_os_launches(os_name):
+    ec2 = MagicMock()
+    ec2.meta.region_name = "us-east-2"
+    service = Ec2InstanceService("alice", client=ec2)
+    service.launch(resource_id=uuid4(), name="vm", ssd_gb=30, request_id="t", os_name=os_name)
+    kwargs = ec2.run_instances.call_args.kwargs
+    assert kwargs["ImageId"].startswith("resolve:ssm:")
+    assert ("canonical/ubuntu" in kwargs["ImageId"]) == (os_name.lower() == "ubuntu")
+    assert ("windows" in kwargs["ImageId"].lower()) == (os_name.lower() == "windows")
+
+
+@pytest.mark.parametrize("os_name", ["amazon-linux", "linux", "debian", "macos", "", "   ", None])
+def test_unsupported_os_is_rejected_without_calling_ec2(os_name):
+    ec2 = MagicMock()
+    ec2.meta.region_name = "us-east-2"
+    service = Ec2InstanceService("alice", client=ec2)
+    with pytest.raises(UnsupportedOS):
+        service.launch(resource_id=uuid4(), name="vm", ssd_gb=16, request_id="t", os_name=os_name)
+    ec2.run_instances.assert_not_called()
+
+
+def test_windows_requires_at_least_30_gb():
+    ec2 = MagicMock()
+    ec2.meta.region_name = "us-east-2"
+    service = Ec2InstanceService("alice", client=ec2)
+    with pytest.raises(ValueError):
+        service.launch(resource_id=uuid4(), name="vm", ssd_gb=16, request_id="t", os_name="windows")
 
 
 def test_resource_id_is_stable_per_approval():

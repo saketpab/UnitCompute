@@ -10,6 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, StringConstraints
 
 from agent.models import VMPlan
+from aws import LaunchUnavailable
 
 # Allow browser requests from the frontend origins configured for this server.
 def configure_cors(application: FastAPI) -> None:
@@ -114,12 +115,6 @@ class LaunchRecord(BaseModel):
     plan: VMPlan
     review: dict[str, str | int | None]
     resource_id: UUID | None = None
-
-
-# Signal that a launch submission should be retried using the same approval.
-class LaunchUnavailable(Exception):
-    pass
-
 
 # Define the durable storage and submission operations used by the approval route.
 class ProvisioningService(Protocol):

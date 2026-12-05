@@ -17,9 +17,29 @@ log = logging.getLogger(__name__)
 TAG_RESOURCE = "unicompute:resource-id"
 TAG_OWNER = "unicompute:owner"
 
-# EC2 resolves this SSM parameter to the latest AL2023 AMI at launch time.
-AMI_PARAM = "resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64"
-MIN_SSD_GB, MAX_SSD_GB = 8, 1024  # platform policy, adjust as needed
+MAX_SSD_GB = 1024  # platform policy, adjust as needed
+
+
+@dataclass(frozen=True)
+class OsImage:
+    ami_param: str  # EC2 resolves this SSM parameter to the latest AMI at launch time
+    min_ssd_gb: int
+    default_instance_type: str
+
+
+# The only operating systems users can request.
+SUPPORTED_OS = {
+    "ubuntu": OsImage(
+        "resolve:ssm:/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id",
+        min_ssd_gb=8,
+        default_instance_type="t3.micro",
+    ),
+    "windows": OsImage(
+        "resolve:ssm:/aws/service/ami-windows-latest/Windows_Server-2022-English-Full-Base",
+        min_ssd_gb=30,  # Windows images need at least 30 GB
+        default_instance_type="t3.medium",  # t3.micro is too small to be usable
+    ),
+}
 
 ACTIVE_STATES = ["pending", "running", "stopping", "stopped", "shutting-down"]
 TRANSIENT_CODES = {
@@ -36,6 +56,10 @@ ACTION_CALLS = {
 
 class LaunchUnavailable(Exception):
     """A launch failed for a temporary reason; retry the same approval."""
+
+
+class UnsupportedOS(ValueError):
+    """The requested operating system is not Ubuntu or Windows."""
 
 
 class InstanceStateError(Exception):
@@ -170,25 +194,31 @@ class Ec2InstanceService:
 
     def launch(
         self, *, resource_id: UUID, name: str, ssd_gb: int, request_id: str,
-        instance_type: str = "t3.micro",
+        os_name: str, instance_type: str | None = None,
     ) -> UUID:
-        """Launch an instance. request_id is the EC2 ClientToken, so retries never duplicate it."""
-        if not MIN_SSD_GB <= ssd_gb <= MAX_SSD_GB:
-            raise ValueError(f"ssd_gb must be between {MIN_SSD_GB} and {MAX_SSD_GB}.")
+        """Launch an Ubuntu or Windows instance; any other OS raises UnsupportedOS.
+
+        request_id is the EC2 ClientToken, so retries never duplicate the instance.
+        """
+        image = SUPPORTED_OS.get(os_name.strip().lower()) if isinstance(os_name, str) else None
+        if image is None:
+            raise UnsupportedOS(f"Unsupported OS {os_name!r}. Supported: {', '.join(SUPPORTED_OS)}.")
+        if not image.min_ssd_gb <= ssd_gb <= MAX_SSD_GB:
+            raise ValueError(f"ssd_gb must be between {image.min_ssd_gb} and {MAX_SSD_GB} for {os_name}.")
         tags = [
             {"Key": "Name", "Value": name},
             {"Key": TAG_RESOURCE, "Value": str(resource_id)},
             {"Key": TAG_OWNER, "Value": self.owner_id},
         ]
         params = {
-            "ImageId": AMI_PARAM,
-            "InstanceType": instance_type,
+            "ImageId": image.ami_param,
+            "InstanceType": instance_type or image.default_instance_type,
             "MinCount": 1,
             "MaxCount": 1,
             "ClientToken": request_id,
             "MetadataOptions": {"HttpTokens": "required"},  # require IMDSv2
             "BlockDeviceMappings": [{
-                "DeviceName": "/dev/xvda",
+                "DeviceName": "/dev/sda1",
                 "Ebs": {"VolumeSize": ssd_gb, "VolumeType": "gp3",
                         "DeleteOnTermination": True, "Encrypted": True},
             }],
