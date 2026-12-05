@@ -1,20 +1,54 @@
-# UniCompute chat API
+# UniCompute FastAPI contract
 
-The frontend sends the user's prompt to FastAPI. FastAPI calls the existing agent in `agent/` through the graph assembled in `run_agent.py`, then returns JSON for the frontend to display.
+FastAPI is the entry point for account creation, sessions, saved chats, and
+instance operations. This guide describes the HTTP contract and does not require
+a frontend checkout.
 
-## Run locally
+## Run the backend
 
-From the repository root, install the dependencies in your Python environment and start the server:
+Install the dependencies with `python -m pip install -r requirements.txt`. Then choose
+one of these modes:
 
-```sh
-python -m pip install -r requirements.txt
-export UNICOMPUTE_LOCAL_CHAT_DEMO=1
-python -m uvicorn api:app --reload
-```
+- **Authenticated backend:** configure `DATABASE_URL`, `SUPABASE_URL`,
+  `SUPABASE_PUBLISHABLE_KEY`, and `GOOGLE_API_KEY` in the process environment
+  (see [database setup](database.md)). Start with `python -m uvicorn api:app`.
+  Authenticated mode never falls back to anonymous access.
+- **Loopback demo:** if you only need to show the planning flow, leave `DATABASE_URL`
+  unset, set `UNICOMPUTE_LOCAL_CHAT_DEMO=1` and `GOOGLE_API_KEY`, and start
+  Uvicorn on its default loopback address. There is no persistence, login or cloud
+  provisioning in this mode. Do not expose it over the network.
 
-Set `GOOGLE_API_KEY` in your environment or in the repository's local `.env` file to try the agent. Keep the key on the backend. Open [interactive API docs](http://127.0.0.1:8000/docs), select an endpoint, and choose **Try it out**. Use `GET /health` to confirm the server responds with `{"status":"ok"}`.
+`GET /health` reports that the process is up, not that external services are
+reachable. The interactive API docs are at `/docs`.
 
-`UNICOMPUTE_LOCAL_CHAT_DEMO=1` enables unauthenticated follow-ups on a local server with provisioning disabled. For a shared deployment, supply a caller-scoped ownership check from `get_chat_ownership()`. Every follow-up checks chat ownership before accessing the checkpoint or launch record. Without an ownership provider, follow-ups return HTTP 503 unless the local demo is enabled. A denied check returns HTTP 404.
+## Authenticate app users
+
+This is the app login, not the team’s Supabase dashboard login. In a real deployment
+serve the application over HTTPS. The frontend should send
+`Authorization: Bearer <access_token>` on app-data calls.
+
+| Endpoint | JSON body or header | Result |
+| --- | --- | --- |
+| `POST /api/auth/signup` | `email`, `password` | 202; check `email_confirmation_required` before expecting a session |
+| `POST /api/auth/login` | `email`, `password` | Access token, refresh token, expiration |
+| `POST /api/auth/refresh` | `refresh_token` | Updated credentials; replace the old pair |
+| `GET /api/auth/me` | Bearer | Verified user identity |
+| `POST /api/auth/logout` | Bearer | 204; clears the current session on the provider |
+
+Discard the tokens on logout. An already-issued access token can remain valid
+until it expires. Never log tokens or put database credentials in the frontend.
+Hosted Supabase email confirmation stays enabled. Before a demo, confirm a test
+account in the test project, or set up a proper sender for outside addresses.
+
+## Retrieve saved chats
+
+`GET /api/chats` lists the signed-in user’s chats, latest first.
+`GET /api/chats/{chat_id}` returns `messages` in display order and the current
+`pending` prompt (or null). A different user receives 404. The saved graph can
+resume a pending clarification after the API process restarts. Repeating an
+identical saved follow-up returns the saved reply; a different reply for the
+same interrupt returns 409. This is not a guarantee that an interruption between
+a graph write and a transcript write will be recovered automatically.
 
 ## Start a conversation
 
@@ -70,14 +104,14 @@ The agent may ask another question or return a plan for review. An abbreviated p
 {"action":"approve","interrupt_id":"example-revised-plan-id"}
 ```
 
-Approval submits the approved plan for launch in the same request when a provisioning service is configured. If submission returns HTTP 503, retry the same approval with the same `chat_id` and `interrupt_id`. Once accepted, the same request returns the existing resource ID. The final response includes `"type":"approved"`, the `chat_id`, the approved `plan`, and these launch fields:
+Approval submits the approved plan for launch in the same request when a provisioning service is configured. If submission returns HTTP 503, retry the same approval with the same `chat_id` and `interrupt_id`. Once a configured provider accepts it, the same request returns the existing resource ID. With no provider configured, an approved plan is stored without launching an instance. The final response includes `"type":"approved"`, the `chat_id`, the approved `plan`, and these launch fields:
 
 | Launch status | Resource ID | What to display |
 | --- | --- | --- |
-| `accepted` | UniCompute resource UUID | Show **Launching** and use the dashboard to check its state. |
+| `accepted` | UniCompute resource UUID | Show **Launching** and poll the instance endpoint for its state. |
 | `not_configured` | `null` | Show that the plan was approved and launch is unavailable in this environment. |
 
-## Frontend behavior
+## Chat response types
 
 | Response type | What to display |
 | --- | --- |
@@ -88,7 +122,7 @@ Approval submits the approved plan for launch in the same request when a provisi
 
 Keep the latest reply for each chat so the controls send its current `interrupt_id`. A 409 means the reply is stale, the chat is complete, or the action does not match what the agent is waiting for. A 404 means the chat was not found. A 422 means the request failed validation. A 503 means the agent is missing its Gemini configuration.
 
-The API currently uses in-memory checkpoints and is intended for local development. Restarting the server clears chats.
+The authenticated backend stores transcripts and graph checkpoints in PostgreSQL. The explicit loopback demo uses memory instead.
 
 ## Connect a browser frontend
 
@@ -101,7 +135,7 @@ python -m uvicorn api:app --reload
 
 Use the frontend's exact scheme, hostname, and port, with no path or trailing slash. For multiple frontend URLs, separate the origins with commas. Restart Uvicorn after changing the setting. Leave it unset for a same-origin frontend or a frontend development proxy.
 
-## Instance dashboard
+## Instance endpoints
 
 `GET /api/instances` returns HTTP 200 with a list of instance summaries, or an empty list when the caller has no instances. Example:
 
@@ -118,14 +152,25 @@ Use the frontend's exact scheme, hostname, and port, with no path or trailing sl
 
 Use the returned UniCompute resource ID in `POST /api/instances/{instance_id}/actions`. Send a JSON body such as `{"action":"stop"}`. Supported actions are `start`, `stop`, `reboot`, and `terminate`. HTTP 202 with an empty body means the service accepted the action. Refresh the instance list to see its current state. HTTP 404 means the instance is unavailable to the caller.
 
-Both routes currently return HTTP 503 because there is no configured instance service. The integration point is `get_instance_service()` in `api.py`. The future implementation must supply a service scoped to the authenticated user, resolve UniCompute IDs to AWS instance IDs and regions, and check ownership before submitting any action. The chat endpoints can be used independently of this service.
+The routes return HTTP 503 when no provider is configured. Use
+`UNICOMPUTE_CLOUD_MODE=simulated` for a safe end-to-end test: records and lifecycle
+states are persisted in Postgres and explicitly labeled simulated; there are no
+AWS calls. Unsupported state transitions return 409. Every query and action is
+scoped to the authenticated owner.
 
 ## Wire up provisioning
 
-Provide a caller-scoped `ProvisioningService` from `get_provisioning_service()` in `api.py` once authentication and database ownership are connected. Provisioning requires a configured ownership provider, including when the local demo flag is set.
+Provisioning requires the authenticated database owner. By default the API can
+approve a plan without launching anything. In simulator mode it returns a saved
+resource with `simulated: true`. Live AWS remains opt-in and requires
+`UNICOMPUTE_CLOUD_MODE=aws`, an exact `UNICOMPUTE_AWS_ACCOUNT_ID`, an approved
+`UNICOMPUTE_AWS_NETWORKS` JSON map of region to `subnet_id` and
+`security_group_id`, and an AWS role with the scoped permissions. Reviewed
+networks must be private. Do not enable live mode before validating IAM,
+launch networking, service quotas and billing in the intended AWS account.
 
 - `save_pending_launch()` atomically stores the exact `VMPlan` and its display summary before FastAPI resumes the graph. Key the record by chat ID and approval interrupt ID, and return the existing record if it is already saved.
 - `get_launch()` loads the record and its resource ID, if accepted, so a retry can recover even after the graph checkpoint is gone.
-- `submit_launch()` uses the saved plan and stable `request_id`. Deduplicate submissions in storage and at AWS, including concurrent calls or a lost response. Persist the resource ID before returning it and record the AWS ID and status for the dashboard. Raise `LaunchUnavailable` for a retryable submission failure.
+- `submit_launch()` uses the saved plan and stable `request_id`. Deduplicate submissions in storage and at AWS, including concurrent calls or a lost response. Persist the resource ID before returning it and record the AWS ID and status for instance reads. Raise `LaunchUnavailable` for a retryable submission failure.
 
-The API tests use fake storage and provisioning. Recovery after a process restart depends on a durable implementation of this interface.
+The signed-in flow is tested against disposable PostgreSQL with a deterministic model. Provider contract tests use doubles. The AWS adapter is covered by stubbed EC2 contract tests and is not verified against a live account. The simulator exercises the same HTTP routes without creating cloud infrastructure.
