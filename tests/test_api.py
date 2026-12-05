@@ -1,12 +1,14 @@
 """Exercise the HTTP chat contract with real LangGraph checkpoints."""
 
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
+from types import SimpleNamespace
 
 import api
+import aws
 from agent.agent_graph import build_agent_graph
 from agent.checkpointing import create_development_checkpointer
 from agent.models import AgentIntent, VMRequest
@@ -261,3 +263,15 @@ def test_instance_routes_with_service(monkeypatch):
         )
         assert response.status_code == 404
         assert service.actions == actions
+
+def test_transient_aws_failure_is_a_retryable_503():
+    def fail(**kwargs):
+        raise aws.LaunchUnavailable("EC2 temporarily unavailable")
+
+    provisioning = SimpleNamespace(submit_launch=fail)
+    launch = SimpleNamespace(resource_id=None, review={})
+
+    with pytest.raises(HTTPException) as exc:
+        api.submit_approved_launch(provisioning, uuid4(), "interrupt-1", launch)
+
+    assert exc.value.status_code == 503
