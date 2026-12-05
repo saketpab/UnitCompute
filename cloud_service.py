@@ -1,8 +1,6 @@
 """Owner-scoped VM lifecycle with a persistent simulator and an opt-in EC2 adapter."""
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
-from functools import lru_cache
 import json
 import os
 import re
@@ -11,20 +9,9 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 from psycopg.types.json import Jsonb
 
 from agent.mappings import OPERATING_SYSTEM_TO_IMAGE_PARAMETER
+from aws import CloudPlanError, CloudStateError, CloudUnavailable, Ec2InstanceService, _aws_clients, _boto_errors
 from database import connect
 from persistence import ChatNotFound, OwnerStore, StoredLaunch
-
-
-class CloudUnavailable(Exception):
-    """The provider cannot safely accept or confirm this operation."""
-
-
-class CloudPlanError(Exception):
-    """The approved plan does not fit the configured provider policy."""
-
-
-class CloudStateError(Exception):
-    """The requested lifecycle action is not valid in the current state."""
 
 
 _SIZES = {"t3.micro": (2, 1), "t3.small": (2, 2), "t3.medium": (2, 4)}
@@ -32,21 +19,12 @@ _OS_BY_IMAGE = {
     entry["image_ssm_parameter"]: operating_system
     for operating_system, entry in OPERATING_SYSTEM_TO_IMAGE_PARAMETER.items()
 }
-_OWNER = "unicompute:owner"
-_RESOURCE = "unicompute:resource-id"
 _ACTIONS = {
     "start": ({"stopped"}, "running"),
     "stop": ({"running"}, "stopped"),
     "reboot": ({"running"}, "running"),
     "terminate": ({"pending", "running", "stopping", "stopped"}, "terminated"),
 }
-_EC2_METHODS = {
-    "start": "start_instances",
-    "stop": "stop_instances",
-    "reboot": "reboot_instances",
-    "terminate": "terminate_instances",
-}
-_NATIVE_ID = re.compile(r"i-[0-9a-f]{8,17}")
 _REGION = re.compile(r"[a-z]{2}(?:-[a-z]+)+-[0-9]+")
 _SUBNET = re.compile(r"subnet-[0-9a-f]{8,17}")
 _GROUP = re.compile(r"sg-[0-9a-f]{8,17}")
@@ -114,50 +92,12 @@ class CloudService:
                 raise CloudPlanError("The approved security group is not available.")
         return operating_system
 
-    def _aws_prepare(self, plan, launch: StoredLaunch, item_id: UUID) -> dict:
-        ec2, ssm = _aws_clients(self.account, plan.region)
-        network = self.networks[plan.region]
+    def _ec2(self, region: str) -> Ec2InstanceService:
         try:
-            ami = ssm.get_parameter(Name=plan.image_ssm_parameter)["Parameter"]["Value"]
-            if not re.fullmatch(r"ami-[0-9a-f]{8,17}", ami):
-                raise CloudUnavailable("AWS did not return a valid image ID.")
-            [image] = ec2.describe_images(ImageIds=[ami])["Images"]
-            root = image["RootDeviceName"]
-            [root_ebs] = [
-                mapping["Ebs"] for mapping in image["BlockDeviceMappings"]
-                if mapping["DeviceName"] == root and "Ebs" in mapping
-            ]
-            if plan.disk_gb < root_ebs["VolumeSize"]:
-                raise CloudPlanError("The approved disk is smaller than the image requires.")
-        except (KeyError, ValueError, TypeError) as exc:
-            raise CloudUnavailable("AWS image metadata is unavailable.") from exc
-        tags = [
-            {"Key": "Name", "Value": plan.name},
-            {"Key": _OWNER, "Value": str(self.owner.owner_id)},
-            {"Key": _RESOURCE, "Value": str(item_id)},
-        ]
-        return {
-            "ImageId": ami,
-            "InstanceType": plan.instance_type,
-            "MinCount": 1,
-            "MaxCount": 1,
-            "ClientToken": launch.request_id,
-            "MetadataOptions": {"HttpTokens": "required"},
-            "NetworkInterfaces": [{
-                "DeviceIndex": 0,
-                "SubnetId": network["subnet_id"],
-                "Groups": [network["security_group_id"]],
-                "AssociatePublicIpAddress": False,
-                "DeleteOnTermination": True,
-            }],
-            "BlockDeviceMappings": [{
-                "DeviceName": root,
-                "Ebs": {"VolumeSize": plan.disk_gb, "VolumeType": "gp3",
-                        "DeleteOnTermination": True, "Encrypted": True},
-            }],
-            "TagSpecifications": [{"ResourceType": resource, "Tags": tags}
-                                  for resource in ("instance", "volume")],
-        }
+            ec2, ssm = _aws_clients(self.account, region)
+        except _boto_errors() as exc:
+            raise CloudUnavailable("AWS account or credentials could not be verified.") from exc
+        return Ec2InstanceService(self.owner.owner_id, ec2, ssm, (self.networks or {}).get(region))
 
     def submit_launch(self, *, chat_id: UUID, interrupt_id: str, request_id: str) -> UUID:
         # The database-generated token is authoritative; API callers cannot replace it.
@@ -185,7 +125,7 @@ class CloudService:
                 return resource_id
             if mode is None:
                 try:
-                    params = self._aws_prepare(plan, launch, item_id) if self.mode == "aws" else {}
+                    params = self._ec2(plan.region).prepare(plan, launch.request_id, item_id) if self.mode == "aws" else {}
                 except _boto_errors() as exc:
                     raise CloudUnavailable("AWS could not prepare the approved launch.") from exc
                 prepared = {"account_scope": self.account, "parameters": params}
@@ -204,7 +144,7 @@ class CloudService:
             if (interface["SubnetId"] != network["subnet_id"]
                     or interface["Groups"] != [network["security_group_id"]]):
                 raise CloudUnavailable("The saved AWS network is no longer approved.")
-            native_id, status = self._aws_submit(item_id, plan.region, params, prepared_at)
+            native_id, status = self._ec2(plan.region).launch(item_id, params, prepared_at)
 
         with connect(self.owner.dsn) as conn:
             current = conn.execute(
@@ -234,34 +174,6 @@ class CloudService:
             )
         return item_id
 
-    def _aws_submit(self, item_id, region, params, prepared_at) -> tuple[str, str]:
-        try:
-            ec2, _ = _aws_clients(self.account, region)
-            existing = [
-                instance
-                for page in ec2.get_paginator("describe_instances").paginate(Filters=[
-                    {"Name": "client-token", "Values": [params["ClientToken"]]},
-                ])
-                for reservation in page["Reservations"]
-                for instance in reservation["Instances"]
-            ]
-            if existing:
-                [instance] = existing
-                _verify_instance(instance, self.owner.owner_id, item_id)
-            else:
-                age = (datetime.now(timezone.utc) - prepared_at).total_seconds()
-                if age >= 3600:
-                    raise CloudUnavailable("An old unresolved launch needs operator reconciliation.")
-                [instance] = ec2.run_instances(**params)["Instances"]
-            native_id = instance["InstanceId"]
-            if not _NATIVE_ID.fullmatch(native_id):
-                raise CloudUnavailable("AWS did not return a valid instance ID.")
-            return native_id, instance["State"]["Name"]
-        except _boto_errors() as exc:
-            raise CloudUnavailable("AWS launch could not be confirmed. Retry the same approval.") from exc
-        except (KeyError, ValueError, TypeError) as exc:
-            raise CloudUnavailable("AWS returned ambiguous launch information.") from exc
-
     def list_instances(self) -> list[Instance]:
         with connect(self.owner.dsn) as conn:
             rows = conn.execute(
@@ -276,7 +188,7 @@ class CloudService:
             for item in rows:
                 item_id, name, region, status, operating_system, cpu, mem, disk, native_id = item
                 if self.mode == "aws":
-                    _, instance = self._aws_lookup(item_id, region, native_id)
+                    instance = self._ec2(region).lookup(item_id, native_id)
                     state = instance["State"]["Name"]
                     if state != status:
                         # Avoid replacing a concurrent lifecycle write with this older observation.
@@ -293,22 +205,6 @@ class CloudService:
                     ))
             return instances
 
-    def _aws_lookup(self, item_id, region, native_id):
-        if not native_id or not _NATIVE_ID.fullmatch(native_id):
-            raise CloudUnavailable("This VM has no valid AWS identity.")
-        try:
-            ec2, _ = _aws_clients(self.account, region)
-            [reservation] = ec2.describe_instances(InstanceIds=[native_id])["Reservations"]
-            [instance] = reservation["Instances"]
-            if instance["InstanceId"] != native_id:
-                raise CloudUnavailable("AWS returned an unexpected instance identity.")
-            _verify_instance(instance, self.owner.owner_id, item_id)
-            return ec2, instance
-        except _boto_errors() as exc:
-            raise CloudUnavailable("AWS could not confirm this VM.") from exc
-        except (KeyError, ValueError, TypeError) as exc:
-            raise CloudUnavailable("AWS returned ambiguous instance information.") from exc
-
     def submit_action(self, instance_id: UUID, action: str) -> bool:
         if action not in _ACTIONS:
             raise CloudStateError("Unsupported VM action.")
@@ -324,27 +220,7 @@ class CloudService:
             region, native_id, status = instance
             allowed, target = _ACTIONS[action]
             if self.mode == "aws":
-                ec2, info = self._aws_lookup(instance_id, region, native_id)
-                status = info["State"]["Name"]
-                submitted = {
-                    "start": {"pending", "running"},
-                    "stop": {"stopping", "stopped"},
-                    "terminate": {"shutting-down", "terminated"},
-                    "reboot": set(),
-                }[action]
-                if status not in submitted:
-                    if status not in allowed:
-                        raise CloudStateError("The VM cannot perform this action in its current state.")
-                    try:
-                        getattr(ec2, _EC2_METHODS[action])(InstanceIds=[native_id])
-                    except _boto_errors() as exc:
-                        if getattr(exc, "response", {}).get("Error", {}).get("Code") == "IncorrectInstanceState":
-                            raise CloudStateError("The VM changed state before AWS accepted the action.") from exc
-                        raise CloudUnavailable("AWS did not confirm the VM action.") from exc
-                    target = {"start": "pending", "stop": "stopping", "terminate": "shutting-down",
-                              "reboot": "running"}[action]
-                else:
-                    target = status
+                target = self._ec2(region).action(instance_id, native_id, action, allowed)
             elif status not in allowed:
                 raise CloudStateError("The VM cannot perform this action in its current state.")
             conn.execute(
@@ -353,30 +229,6 @@ class CloudService:
                 (target, instance_id, self.owner.owner_id),
             )
             return True
-
-
-def _verify_instance(instance, owner_id, resource_id) -> None:
-    tags = {entry["Key"]: entry["Value"] for entry in instance.get("Tags", [])}
-    if tags.get(_OWNER) != str(owner_id) or tags.get(_RESOURCE) != str(resource_id):
-        raise CloudUnavailable("AWS instance ownership could not be verified.")
-
-
-def _boto_errors():
-    from botocore.exceptions import BotoCoreError, ClientError
-    return BotoCoreError, ClientError
-
-
-@lru_cache(maxsize=16)
-def _aws_clients(account: str, region: str):
-    import boto3
-    from botocore.config import Config
-
-    config = Config(connect_timeout=5, read_timeout=10, retries={"mode": "standard", "max_attempts": 3})
-    session = boto3.Session(region_name=region)
-    actual = session.client("sts", config=config).get_caller_identity()["Account"]
-    if actual != account:
-        raise CloudUnavailable("AWS credentials do not match the configured account.")
-    return session.client("ec2", config=config), session.client("ssm", config=config)
 
 
 def get_cloud_service(owner: OwnerStore | None) -> CloudService | None:

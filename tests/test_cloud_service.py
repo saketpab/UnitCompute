@@ -180,6 +180,7 @@ def test_aws_reconciles_an_ambiguous_response_and_preserves_the_approved_plan(st
     [sent] = ec2.launch_calls
     assert sent["ClientToken"] == stored.request_id
     assert sent["ImageId"] == "ami-0123456789abcdef0"
+    assert sent["CreditSpecification"] == {"CpuCredits": "standard"}
     assert sent["InstanceType"] == both.plan.instance_type
     assert sent["NetworkInterfaces"][0] == {
         "DeviceIndex": 0, "SubnetId": network["subnet_id"], "Groups": [network["security_group_id"]],
@@ -244,7 +245,7 @@ def test_aws_reconciles_an_ambiguous_response_and_preserves_the_approved_plan(st
 
     ec2.instance["Tags"] = [{"Key": "Name", "Value": "incorrect ownership"}]
     with pytest.raises(CloudUnavailable):
-        service._aws_lookup(rid, "us-east-2", native)
+        service._ec2("us-east-2").lookup(rid, native)
     with pytest.raises(CloudUnavailable):
         CloudService(alice, "simulated").get_launch(**key)
 
