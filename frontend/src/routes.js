@@ -1,5 +1,11 @@
+export function workspaceRoute(route) {
+  return ['workspace','chats','instances'].includes(route) ||
+    /^chat\/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(route);
+}
+
 export function getRoute(hash) {
-  return hash === '#sign-in' ? 'sign-in' : hash === '#sign-up' ? 'sign-up' : 'home';
+  const route = hash.replace(/^#/, '');
+  return workspaceRoute(route) || ['sign-in','sign-up'].includes(route) ? route : 'home';
 }
 
 export function authCopy(mode) {

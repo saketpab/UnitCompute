@@ -142,7 +142,7 @@ class SupabaseAuth:
             headers["Authorization"] = f"Bearer {bearer}"
         try:
             with httpx.Client(
-                timeout=5.0,
+                timeout=httpx.Timeout(15.0, connect=8.0),
                 follow_redirects=False,
                 trust_env=False,
                 transport=self.transport,
@@ -201,6 +201,9 @@ class SupabaseAuth:
         response = self._request("POST", "token", params={"grant_type": grant}, json=body)
         if response.status_code in {400, 401, 403, 422}:
             raise _unauthorized()
+        if grant == "refresh_token" and response.status_code == 404:
+            if _object(response).get("error_code") in {"refresh_token_not_found", "session_not_found"}:
+                raise _unauthorized()
         if not response.is_success:
             raise _unavailable()
         return _session(_object(response))

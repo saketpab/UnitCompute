@@ -25,7 +25,7 @@ def store():
     scoped = make_conninfo(dsn, options=f"-csearch_path={schema}")
     try:
         with psycopg.connect(scoped) as conn:
-            assert migrate(conn) == [1, 2]
+            assert migrate(conn) == [1, 2, 3]
         yield PostgresStore(scoped)
     finally:
         with psycopg.connect(dsn, autocommit=True) as conn:

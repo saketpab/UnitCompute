@@ -4,7 +4,9 @@ import '@fontsource/inter/600.css';
 import '@fontsource/inter/700.css';
 import '@tabler/icons-webfont/dist/tabler-icons.min.css';
 import './style.css';
-import { getRoute, authCopy } from './routes.js';
+import { getRoute, authCopy, workspaceRoute } from './routes.js';
+import { createApi } from './api.js';
+import { mountWorkspace } from './workspace.js';
 
 const icon = name => `<i class="ti ti-${name}" aria-hidden="true"></i>`;
 const wordmark = `<a class="wordmark" href="#home" aria-label="UniCompute home"><span class="brand-icon">${icon('box')}</span>UniCompute</a>`;
@@ -60,7 +62,6 @@ function authPage(mode) {
           <button class="password-toggle" type="button" aria-controls="password" aria-label="Show password" aria-pressed="false">${icon('eye')}</button></div>
           ${copy.signup ? '<p class="hint" id="password-help">Use at least 8 characters.</p>' : ''}
           <button class="button gold submit" type="submit">${copy.button} ${icon('arrow-right')}</button>
-          <p class="preview-note"><strong>Design preview.</strong> No credentials are sent or saved.</p>
           <p class="feedback" role="status" hidden></p>
         </form>
         <p class="switch">${copy.switchText} <a href="#${copy.otherRoute}">${copy.otherLabel}</a></p>
@@ -70,34 +71,89 @@ function authPage(mode) {
 }
 
 const app = document.querySelector('#app');
+const api = createApi();
+const state = {replies: new Map(), approvalRetry: null};
+let identity, cleanup, authAttempt, authNotice, returnTo;
+function changeRoute(route) {
+  if (window.location.hash === '#' + route) render(true);
+  else window.location.hash = route;
+}
+function signOut(message) {
+  identity = undefined;
+  state.replies.clear();
+  state.approvalRetry = null;
+  authNotice = message;
+  changeRoute('sign-in');
+}
 function render(focus) {
-  const route = getRoute(window.location.hash);
-  document.title = route === 'home' ? 'UniCompute | Cloud planning workspace' : `${authCopy(route).button} | UniCompute`;
-  app.innerHTML = `<a class="skip" href="#main">Skip to content</a>${route === 'home' ? landing() : authPage(route)}`;
+  cleanup?.();
+  cleanup = undefined;
+  let route = getRoute(window.location.hash);
+  if (workspaceRoute(route) && !identity) {
+    returnTo = route;
+    window.history.replaceState(null, '', '#sign-in');
+    route = 'sign-in';
+  }
+  const workspace = Boolean(identity) && (workspaceRoute(route) || route === 'sign-up' || route === 'sign-in');
+  document.title = workspace ? 'UniCompute | Workspace' : route === 'home' ? 'UniCompute | Cloud planning workspace' : `${authCopy(route).button} | UniCompute`;
+  app.innerHTML = `<a class="skip" href="#main">Skip to content</a><div id="page"></div>`;
+  const page = app.querySelector('#page');
+  if (workspace) cleanup = mountWorkspace(page, workspaceRoute(route) ? route : 'workspace', identity, api, state, changeRoute, signOut);
+  else page.innerHTML = route === 'home' ? landing() : authPage(route);
   app.querySelector('.skip').addEventListener('click', event => {
     event.preventDefault();
-    document.querySelector('#main').focus();
+    app.querySelector('#main').focus();
   });
-  if (focus) document.querySelector('#main').focus({preventScroll:true});
-  if (route === 'home') return;
-  const toggle = app.querySelector('.password-toggle');
-  const pw = app.querySelector('#password');
+  if (focus) app.querySelector('#main').focus({preventScroll:true});
+  if (workspace || route === 'home') return;
+  const form = page.querySelector('#account-form');
+  const toggle = form.querySelector('.password-toggle');
+  const pw = form.querySelector('#password');
+  const feedback = form.querySelector('.feedback');
+  const submit = form.querySelector('button[type="submit"]');
+  function showMessage(message) {
+    feedback.textContent = message;
+    feedback.hidden = !message;
+  }
   function showPassword(show) {
     pw.type = show ? 'text' : 'password';
     toggle.setAttribute('aria-pressed', String(show));
     toggle.setAttribute('aria-label', show ? 'Hide password' : 'Show password');
     toggle.innerHTML = icon(show ? 'eye-off' : 'eye');
   }
+  showMessage(authNotice);
+  authNotice = '';
   toggle.addEventListener('click', () => showPassword(pw.type === 'password'));
-  app.querySelector('form').addEventListener('submit', event => {
+  form.addEventListener('submit', async event => {
     event.preventDefault();
+    if (authAttempt) { showMessage('An account request is already in progress.'); return; }
+    const current = {};
+    authAttempt = current;
+    const credentials = {email: form.elements.email.value.trim(), password: pw.value};
     pw.value = '';
     showPassword(false);
-    const feedback = app.querySelector('.feedback');
-    feedback.textContent = route === 'sign-up'
-      ? 'The sign-up form is valid. Account creation is not connected in this preview.'
-      : 'The sign-in form is valid. Live sign-in is not connected in this preview.';
-    feedback.hidden = false;
+    submit.disabled = true;
+    form.setAttribute('aria-busy', 'true');
+    showMessage(route === 'sign-up' ? 'Creating account…' : 'Signing in…');
+    try {
+      const result = await api.authenticate(route, credentials);
+      if (result.confirm) {
+        authNotice = 'Check your email for a confirmation link. After confirming, return here to sign in.';
+        changeRoute('sign-in');
+      } else {
+        identity = result.identity;
+        const next = returnTo ?? 'workspace';
+        returnTo = undefined;
+        changeRoute(next);
+      }
+    } catch (error) {
+      const message = error.status === 401 ? 'Sign-in failed. Check your credentials and confirm your email first.' : error.message;
+      if (form.isConnected) showMessage(message);
+    } finally {
+      if (authAttempt === current) authAttempt = undefined;
+      submit.disabled = false;
+      form.removeAttribute('aria-busy');
+    }
   });
 }
 window.addEventListener('hashchange', () => render(true));

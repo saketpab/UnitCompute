@@ -187,6 +187,8 @@ def test_chat_clarify_revise_and_approve(monkeypatch, launch_enabled, lose_check
             "plan": revised["plan"],
             "launch_status": "accepted" if launch_enabled else "not_configured",
             "resource_id": str(provisioning.resource_id) if launch_enabled else None,
+            "provider": None,
+            "simulated": False,
         }
         replay = client.post(path, json=approval)
         if launch_enabled:
