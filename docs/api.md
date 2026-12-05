@@ -1,6 +1,8 @@
-# UniCompute chat API
+# UniCompute FastAPI contract
 
-The frontend sends the user's prompt to FastAPI. FastAPI calls the existing agent in `agent/` through the graph assembled in `run_agent.py`, then returns JSON for the frontend to display.
+FastAPI is the entry point for account creation, sessions, saved chats, and
+instance operations. This guide describes the HTTP contract and does not require
+a frontend checkout.
 
 ## Run the backend
 
@@ -102,14 +104,14 @@ The agent may ask another question or return a plan for review. An abbreviated p
 {"action":"approve","interrupt_id":"example-revised-plan-id"}
 ```
 
-Approval submits the approved plan for launch in the same request when a provisioning service is configured. If submission returns HTTP 503, retry the same approval with the same `chat_id` and `interrupt_id`. Once a configured provider accepts it, the same request returns the existing resource ID. Current main has no enabled provider; an approved plan is stored without launching an instance. The final response includes `"type":"approved"`, the `chat_id`, the approved `plan`, and these launch fields:
+Approval submits the approved plan for launch in the same request when a provisioning service is configured. If submission returns HTTP 503, retry the same approval with the same `chat_id` and `interrupt_id`. Once a configured provider accepts it, the same request returns the existing resource ID. With no provider configured, an approved plan is stored without launching an instance. The final response includes `"type":"approved"`, the `chat_id`, the approved `plan`, and these launch fields:
 
 | Launch status | Resource ID | What to display |
 | --- | --- | --- |
-| `accepted` | UniCompute resource UUID | Show **Launching** and use the dashboard to check its state. |
+| `accepted` | UniCompute resource UUID | Show **Launching** and poll the instance endpoint for its state. |
 | `not_configured` | `null` | Show that the plan was approved and launch is unavailable in this environment. |
 
-## Frontend behavior
+## Chat response types
 
 | Response type | What to display |
 | --- | --- |
@@ -133,7 +135,7 @@ python -m uvicorn api:app --reload
 
 Use the frontend's exact scheme, hostname, and port, with no path or trailing slash. For multiple frontend URLs, separate the origins with commas. Restart Uvicorn after changing the setting. Leave it unset for a same-origin frontend or a frontend development proxy.
 
-## Instance dashboard
+## Instance endpoints
 
 `GET /api/instances` returns HTTP 200 with a list of instance summaries, or an empty list when the caller has no instances. Example:
 
@@ -150,14 +152,25 @@ Use the frontend's exact scheme, hostname, and port, with no path or trailing sl
 
 Use the returned UniCompute resource ID in `POST /api/instances/{instance_id}/actions`. Send a JSON body such as `{"action":"stop"}`. Supported actions are `start`, `stop`, `reboot`, and `terminate`. HTTP 202 with an empty body means the service accepted the action. Refresh the instance list to see its current state. HTTP 404 means the instance is unavailable to the caller.
 
-Both routes currently return HTTP 503 because there is no configured instance service. The integration point is `get_instance_service()` in `api.py`. The future implementation must supply a service scoped to the authenticated user, resolve UniCompute IDs to AWS instance IDs and regions, and check ownership before submitting any action. The chat endpoints can be used independently of this service.
+The routes return HTTP 503 when no provider is configured. Use
+`UNICOMPUTE_CLOUD_MODE=simulated` for a safe end-to-end test: records and lifecycle
+states are persisted in Postgres and explicitly labeled simulated; there are no
+AWS calls. Unsupported state transitions return 409. Every query and action is
+scoped to the authenticated owner.
 
 ## Wire up provisioning
 
-Provide a caller-scoped `ProvisioningService` from `get_provisioning_service()` in `api.py` once authentication and database ownership are connected. Provisioning requires a configured ownership provider, including when the local demo flag is set.
+Provisioning requires the authenticated database owner. By default the API can
+approve a plan without launching anything. In simulator mode it returns a saved
+resource with `simulated: true`. Live AWS remains opt-in and requires
+`UNICOMPUTE_CLOUD_MODE=aws`, an exact `UNICOMPUTE_AWS_ACCOUNT_ID`, an approved
+`UNICOMPUTE_AWS_NETWORKS` JSON map of region to `subnet_id` and
+`security_group_id`, and an AWS role with the scoped permissions. Reviewed
+networks must be private. Do not enable live mode before validating IAM,
+launch networking, service quotas and billing in the intended AWS account.
 
 - `save_pending_launch()` atomically stores the exact `VMPlan` and its display summary before FastAPI resumes the graph. Key the record by chat ID and approval interrupt ID, and return the existing record if it is already saved.
 - `get_launch()` loads the record and its resource ID, if accepted, so a retry can recover even after the graph checkpoint is gone.
-- `submit_launch()` uses the saved plan and stable `request_id`. Deduplicate submissions in storage and at AWS, including concurrent calls or a lost response. Persist the resource ID before returning it and record the AWS ID and status for the dashboard. Raise `LaunchUnavailable` for a retryable submission failure.
+- `submit_launch()` uses the saved plan and stable `request_id`. Deduplicate submissions in storage and at AWS, including concurrent calls or a lost response. Persist the resource ID before returning it and record the AWS ID and status for instance reads. Raise `LaunchUnavailable` for a retryable submission failure.
 
-The signed-in flow is tested against disposable PostgreSQL with a deterministic model. Provider contract tests use doubles. A live EC2 adapter and its permissions must be reviewed and deployed separately before the instance routes or live launch are enabled.
+The signed-in flow is tested against disposable PostgreSQL with a deterministic model. Provider contract tests use doubles. The AWS adapter is covered by stubbed EC2 contract tests and is not verified against a live account. The simulator exercises the same HTTP routes without creating cloud infrastructure.

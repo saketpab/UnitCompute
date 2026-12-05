@@ -175,6 +175,15 @@ class OwnerStore:
                 (chat_id, self.owner_id),
             )]
 
+    def latest_reply(self, chat_id: UUID) -> JsonObject | None:
+        with connect(self.dsn) as connection:
+            row = connection.execute(
+                """SELECT reply FROM chat_turns WHERE chat_id = %s AND user_id = %s
+                   ORDER BY created_at DESC, interrupt_id DESC LIMIT 1""",
+                (chat_id, self.owner_id),
+            ).fetchone()
+            return row[0] if row is not None else None
+
     def _get_turn(self, connection: Connection, chat_id: UUID, interrupt_id: str) -> SavedTurn | None:
         row = connection.execute(
             """SELECT request, reply FROM chat_turns

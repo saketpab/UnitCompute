@@ -193,3 +193,9 @@ def test_bad_host_or_nonpublishable_key_fails_closed(monkeypatch, origin, key):
     app.include_router(router)
     response = TestClient(app).get("/api/auth/me", headers=BEARER)
     assert response.status_code == 503
+
+@pytest.mark.parametrize("code, expected", [("refresh_token_not_found", 401), ("session_not_found", 401), ("unknown", 503)])
+def test_rejected_refresh_distinguishes_missing_session_from_service_error(make_client, code, expected):
+    client, _ = make_client(lambda _: httpx.Response(404, json={"error_code": code}))
+    response = client.post("/api/auth/refresh", json={"refresh_token": "revoked-token"})
+    assert response.status_code == expected

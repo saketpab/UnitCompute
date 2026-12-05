@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field, StringConstraints
 
 from agent.models import VMPlan
 from auth import get_auth, get_bearer_token, router as auth_router
+from cloud_service import CloudPlanError, CloudStateError, CloudUnavailable, get_cloud_service
 from persistence import ChatNotFound, LaunchConflict, OwnerStore, PostgresStore, TurnConflict
 
 # Allow browser requests from the frontend origins configured for this server.
@@ -66,6 +67,21 @@ async def missing_chat(_request: Request, _error: ChatNotFound) -> JSONResponse:
 @app.exception_handler(LaunchConflict)
 async def conflict(_request: Request, _error: Exception) -> JSONResponse:
     return JSONResponse({"detail": "This reply conflicts with a saved turn."}, status_code=409)
+
+@app.exception_handler(CloudUnavailable)
+async def cloud_unavailable(_request: Request, _error: CloudUnavailable) -> JSONResponse:
+    return JSONResponse({"detail": "VM provider unavailable. Retry the same request."}, status_code=503)
+
+
+@app.exception_handler(CloudPlanError)
+async def unsupported_plan(_request: Request, error: CloudPlanError) -> JSONResponse:
+    return JSONResponse({"detail": str(error)}, status_code=422)
+
+
+@app.exception_handler(CloudStateError)
+async def invalid_state(_request: Request, error: CloudStateError) -> JSONResponse:
+    return JSONResponse({"detail": str(error)}, status_code=409)
+
 
 graph_lock = Lock()
 # Requests for the same chat share a lock while checking and resuming a checkpoint.
@@ -156,6 +172,8 @@ class ApprovedPlan(ChatReply):
     plan: dict[str, str | int | None]
     launch_status: Literal["not_configured", "accepted"] = "not_configured"
     resource_id: UUID | None = None
+    provider: str | None = None
+    simulated: bool = False
 
 
 # The frontend uses "type" to choose between a question, plan review, and message.
@@ -197,8 +215,8 @@ class ProvisioningService(Protocol):
 
 
 # Leave approval available for local demos until the real service is wired in.
-def get_provisioning_service() -> ProvisioningService | None:
-    return None
+def get_provisioning_service(owner: OwnerDependency) -> ProvisioningService | None:
+    return get_cloud_service(owner)
 
 
 ProvisioningServiceDependency = Annotated[
@@ -222,6 +240,12 @@ class InstanceSummary(BaseModel):
     name: str
     region: str
     status: str
+    provider: str | None = None
+    simulated: bool = False
+    operating_system: str | None = None
+    vcpus: int | None = None
+    memory_mib: int | None = None
+    storage_gb: int | None = None
 
 
 # Define the lifecycle action requested by the dashboard.
@@ -239,7 +263,9 @@ class InstanceService(Protocol):
 
 
 # Provide the service through FastAPI dependency injection once it is wired up.
-def get_instance_service(_owner: OwnerDependency) -> InstanceService:
+def get_instance_service(owner: OwnerDependency) -> InstanceService:
+    if service := get_cloud_service(owner):
+        return service
     raise HTTPException(status_code=503, detail="Instance management is not configured.")
 
 
@@ -342,6 +368,7 @@ class ChatMessageResponse(BaseModel):
 class ChatHistoryResponse(BaseModel):
     messages: list[ChatMessageResponse]
     pending: MissingDetail | PlanReview | None = None
+    latest_reply: FollowUpReply | None = None
 
 
 def persistent_owner(owner: OwnerStore | None) -> OwnerStore:
@@ -364,7 +391,8 @@ def chat_history(chat_id: UUID, owner: OwnerDependency):
     snapshot = graph.get_state({"configurable": {"thread_id": str(chat_id)}})
     interrupts = [pending for task in snapshot.tasks for pending in task.interrupts]
     pending = format_reply(chat_id, {"__interrupt__": interrupts}) if interrupts else None
-    return {"messages": messages, "pending": pending}
+    last = owner.latest_reply(chat_id)
+    return {"messages": messages, "pending": pending, "latest_reply": last}
 
 
 # Convert a LangGraph result into the JSON response the frontend expects.
@@ -397,6 +425,8 @@ def submit_approved_launch(
         "plan": launch.review,
         "launch_status": "accepted",
         "resource_id": resource_id,
+        "provider": getattr(provisioning, "mode", None),
+        "simulated": getattr(provisioning, "mode", None) == "simulated",
     }
 
 

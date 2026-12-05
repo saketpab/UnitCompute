@@ -30,7 +30,7 @@ def backend_db():
     dsn = make_conninfo(target, options=f"-csearch_path={schema}")
     try:
         with database.connect(dsn) as conn:
-            assert database.migrate(conn) == [1, 2]
+            assert database.migrate(conn) == [1, 2, 3]
             assert database.migrate(conn) == []
         pool, saver = create_postgres_checkpointer(dsn)
         try:
