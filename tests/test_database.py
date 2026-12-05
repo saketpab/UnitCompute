@@ -82,7 +82,7 @@ def test_schema_fresh_repeat_and_concurrent_migration(target):
             return database.migrate(conn)
 
     with ThreadPoolExecutor(max_workers=4) as pool:
-        assert sorted(pool.map(apply, range(4))) == [[], [], [], [1]]
+        assert sorted(pool.map(apply, range(4))) == [[], [], [], [1, 2, 3]]
     with connection(target) as conn:
         assert database.migrate(conn) == []
         tables = {
@@ -97,6 +97,8 @@ def test_schema_fresh_repeat_and_concurrent_migration(target):
             "messages",
             "resources",
             "unitcompute_schema_migrations",
+            "chat_turns",
+            "chat_launches",
         }
 
 
@@ -148,6 +150,10 @@ def test_applied_history_is_never_rewritten(target, tmp_path, monkeypatch):
         owner = user(conn)
     original = database.MIGRATIONS.joinpath("001_initial.sql").read_text()
     (tmp_path / "001_initial.sql").write_text(original + "\n-- changed\n")
+    for path in database.MIGRATIONS.glob("*.sql"):
+        if path.name == "001_initial.sql":
+            continue
+        (tmp_path / path.name).write_bytes(path.read_bytes())
     monkeypatch.setattr(database, "MIGRATIONS", tmp_path)
     with connection(target) as conn:
         before = conn.execute("SELECT * FROM unitcompute_schema_migrations").fetchall()
