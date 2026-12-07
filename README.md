@@ -1,99 +1,96 @@
-# 1. Configure the backend
+# UniCompute
 
-Open a terminal in `backend` and create your local environment file:
+## 1. First-Time Setup
+
+Complete these steps once when setting up the project for the first time.
+
+### Requirements
+- Python 3.11+
+- Node.js and npm
+- A Supabase project with PostgreSQL and Auth enabled
+- A Google AI Studio API key
+
+### Step 1: Configure the backend
+
+Open a terminal in the main project folder and navigate to `backend`. Then, create your environment file:
 
 ```powershell
-# Windows
+cd backend
 Copy-Item .env.example .env
 ```
 
-```bash
-# macOS / Linux
-cp .env.example .env
+Open `backend/.env` and fill in the required values:
+
+- `DATABASE_URL`
+- `SUPABASE_URL`
+- `SUPABASE_PUBLISHABLE_KEY`
+- `GOOGLE_API_KEY`
+
+For local testing, set:
+
+```env
+UNICOMPUTE_CLOUD_MODE=simulated
 ```
 
-Edit `backend/.env` and set
-- `DATABASE_URL`: PostgreSQL connection string for the application database.
-- `SUPABASE_URL` and `SUPABASE_PUBLISHABLE_KEY`: Supabase Auth project settings.
-- `GOOGLE_API_KEY`: Google AI Studio key for Gemini planning.
-- `UNICOMPUTE_ALLOWED_ORIGINS`: include the Vite origin, normally `http://localhost:5173,http://127.0.0.1:5173`.
-- `UNICOMPUTE_CLOUD_MODE`: use `simulated` for safe end-to-end tests or `aws` for actual EC2 operations.
+This mode allows for testing VM functionality without creating actual AWS resources or needing to set up AWS stuff.
 
-For local AWS development, configure a named AWS CLI profile on the backend machine (never in the browser):
+### Step 2: Install backend dependencies
 
-```bash
-aws configure --profile unicompute
-```
+From the `backend` directory:
 
-For real AWS mode, also set `UNICOMPUTE_AWS_ACCOUNT_ID` and `UNICOMPUTE_AWS_NETWORKS`. The latter is a JSON object mapping each allowed region to an approved private subnet and security group, for example:
-
-```json
-{"us-east-2":{"subnet_id":"subnet-0123456789abcdef0","security_group_id":"sg-0123456789abcdef0"}}
-```
-
-Set `UNICOMPUTE_AWS_PROFILE=unicompute` when using that local profile. In hosted deployments, prefer a scoped IAM role instead. The backend verifies the AWS account identity against `UNICOMPUTE_AWS_ACCOUNT_ID`. Do not use root credentials or place AWS secrets in frontend files.
-
-`UNICOMPUTE_CLOUD_MODE=simulated` persists test VMs in PostgreSQL without contacting AWS. Use this before enabling `aws`. If cloud mode is unset, the assistant can prepare a plan but cannot launch it.
-
-# 2. Install and test before starting the app
-
-From `backend`:
-
-```bash
+```powershell
 python -m venv .venv
-# Windows PowerShell: .venv\\Scripts\\Activate.ps1
-# macOS / Linux: source .venv/bin/activate
-python -m pip install --upgrade pip
-pip install -r requirements.txt
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
 ```
 
-Run the tests that do not require a database or cloud account:
+### Step 3: Initialize the database
 
-```bash
-pytest -q tests/test_auth.py tests/test_api.py
-```
+Still inside `backend`, run:
 
-The PostgreSQL integration tests require a separate, disposable test database. Set `TEST_DATABASE_URL` to that database (not your production database), then run:
-
-```bash
-pytest -q tests/test_database.py tests/test_persistence.py tests/test_cloud_service.py tests/test_backend.py
-```
-
-The test suite does not provision AWS resources. `test_auth.py` uses a deterministic fake auth transport; API tests use in-memory graph/test doubles. The cloud-service, database, persistence, and backend integration tests require PostgreSQL and create/drop isolated test schemas in the database named by `TEST_DATABASE_URL`.
-
-Build-check the frontend before starting the servers:
-
-```bash
-cd ../frontend
-npm ci
-npm run build
-```
-
-# 3. Initialize PostgreSQL and start the backend
-
-After configuring `DATABASE_URL`, run the schema and LangGraph checkpoint setup from `backend`:
-
-```bash
+```powershell
 python -m database
 python -m agent.checkpointing
 ```
 
-Then start the API:
+These commands initialize the application database and LangGraph checkpoint tables. You only need to run them during initial setup or when introducing new database migrations.
 
-```bash
+### Step 4: Install frontend dependencies
+
+Open a second terminal and navigate to `frontend`:
+
+```powershell
+cd frontend
+npm install
+```
+
+
+## 2. Running the Project After First-Time Setup
+
+Whenever you want to launch UniCompute, you only need to start the backend and frontend.
+
+### Step 1: Start the backend
+
+Open terminal:
+
+```powershell
+cd backend
 uvicorn api:app --reload --host 127.0.0.1 --port 8000
 ```
 
-Vite proxies `/api` and `/health` to the backend on port 8000.
-API documentation: http://127.0.0.1:8000/docs
-Health check: http://127.0.0.1:8000/health
+### Step 2: Start the frontend
 
-# 4. Start the frontend
+Open a second terminal:
 
-In a second terminal:
-
-```bash
+```powershell
 cd frontend
-npm ci
 npm run dev
 ```
+
+### Step 3: Open UniCompute
+
+Open the local URL printed by Vite, normally http://127.0.0.1:5173
+
+The backend API is available at http://127.0.0.1:8000
+
+API documentation is available at http://127.0.0.1:8000/docs

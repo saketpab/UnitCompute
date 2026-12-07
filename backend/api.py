@@ -1,5 +1,6 @@
 """HTTP entry point for UniCompute."""
-
+from agent.config import load_local_environment
+load_local_environment()
 from contextlib import asynccontextmanager, nullcontext
 from datetime import datetime
 from os import getenv
