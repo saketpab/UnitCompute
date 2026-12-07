@@ -334,6 +334,22 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@app.get("/api/config")
+def public_config() -> dict[str, bool | str]:
+    """Expose feature availability only; never return credentials or account secrets."""
+    cloud_mode = getenv("UNICOMPUTE_CLOUD_MODE", "")
+    return {
+        "ai_configured": bool(getenv("GOOGLE_API_KEY")),
+        "auth_required": bool(getenv("DATABASE_URL")),
+        "auth_configured": bool(getenv("SUPABASE_URL") and getenv("SUPABASE_PUBLISHABLE_KEY")),
+        "aws_profile_configured": bool(getenv("UNICOMPUTE_AWS_PROFILE")),
+        "aws_configured": cloud_mode == "aws",
+        "cloud_mode": cloud_mode or "not_configured",
+        "aws_region": getenv("AWS_DEFAULT_REGION", "us-east-2"),
+        "local_demo": demo_mode(),
+    }
+
+
 @app.post("/api/chats", status_code=201, response_model=InitialReply)
 # Start a new agent conversation and return its first reply.
 def create_chat(request: ChatRequest, owner: OwnerDependency) -> dict:

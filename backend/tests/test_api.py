@@ -264,3 +264,22 @@ def test_instance_routes_with_service(monkeypatch):
         )
         assert response.status_code == 404
         assert service.actions == actions
+
+
+def test_public_config_does_not_expose_secrets(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "postgresql://private-user:private-password@localhost/unitcompute")
+    monkeypatch.setenv("SUPABASE_URL", "https://abcdefghijklmnopqrst.supabase.co")
+    monkeypatch.setenv("SUPABASE_PUBLISHABLE_KEY", "sb_publishable_example")
+    monkeypatch.setenv("GOOGLE_API_KEY", "private-google-key")
+    monkeypatch.setenv("UNICOMPUTE_CLOUD_MODE", "simulated")
+    with TestClient(api.app) as client:
+        response = client.get("/api/config")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["auth_required"] is True
+    assert body["auth_configured"] is True
+    assert body["ai_configured"] is True
+    assert body["cloud_mode"] == "simulated"
+    assert "private-password" not in response.text
+    assert "private-google-key" not in response.text
+    assert "sb_publishable_example" not in response.text

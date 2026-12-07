@@ -19,8 +19,8 @@ from agent.translator import RequestTranslator
 from agent.workflow import build_create_ec2_workflow
 
 
-def build_graph(*, checkpointer=None):
-    """Create the graph with the supplied checkpoint backend, or memory for the CLI."""
+def build_graph():
+    """Create a locally runnable graph with in-memory checkpoints."""
     load_local_environment()
     chat_model = ChatGoogleGenerativeAI(
         model='gemini-2.5-flash',
@@ -35,7 +35,7 @@ def build_graph(*, checkpointer=None):
     return build_agent_graph(
         IntentRouter(chat_model),
         create_workflow,
-        checkpointer=checkpointer if checkpointer is not None else create_development_checkpointer(),
+        checkpointer=create_development_checkpointer(),
     )
 
 
