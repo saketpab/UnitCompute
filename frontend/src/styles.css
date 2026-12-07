@@ -2125,3 +2125,18 @@ button {
   background: #2a3c54;
   color: #fff;
 }
+.uc-page-transition {
+  animation: pageEnter 240ms ease-out both;
+}
+
+@keyframes pageEnter {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}

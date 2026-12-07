@@ -581,12 +581,40 @@ export default function App() {
     <div className="uc-app">
       <Sidebar page={page} setPage={setPage} onLogout={config?.auth_required ? logout : null}/>
       <main className="uc-main">
-        {page === 'Home' && <Home instances={instances} setPage={setPage} setChatPrompt={setChatPrompt}/>}
-        {page === 'VM Dashboard' && <Dashboard instances={instances} refresh={() => refresh()} onAction={performAction} loading={loading}/>}
-        {page === 'Agent Creation' && <Chat key={chatPrompt || 'new-chat'} initialPrompt={chatPrompt} onInstancesChanged={() => refresh(true)}/>}
-        {page === 'Usage Statistics' && <Usage instances={instances}/>}
-        {page === 'Settings' && <Settings health={health} config={config}/>}
-        {toast && <div className="uc-toast" role="status">{toast}<button onClick={() => setToast('')}>×</button></div>}
+        <div className="uc-page-transition" key={page}>
+          {page === 'Home' && (
+            <Home
+              instances={instances}
+              setPage={setPage}
+              setChatPrompt={setChatPrompt}
+            />
+          )}
+
+          {page === 'VM Dashboard' && (
+            <Dashboard
+              instances={instances}
+              refresh={() => refresh()}
+              onAction={performAction}
+              loading={loading}
+            />
+          )}
+
+          {page === 'Agent Creation' && (
+            <Chat
+              key={chatPrompt || 'new-chat'}
+              initialPrompt={chatPrompt}
+              onInstancesChanged={() => refresh(true)}
+            />
+          )}
+
+          {page === 'Usage Statistics' && (
+            <Usage instances={instances} />
+          )}
+
+          {page === 'Settings' && (
+            <Settings health={health} config={config} />
+          )}
+        </div>
       </main>
     </div>
   );
